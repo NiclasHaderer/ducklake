@@ -203,6 +203,9 @@ struct DuckLakeCommitContext {
 	bool SupportsRowVisibility() const {
 		return duckdb::SupportsRowVisibility(catalog_version);
 	}
+	bool SupportsDataFileOrder() const {
+		return duckdb::SupportsDataFileOrder(catalog_version);
+	}
 	//! The lineage the commit continues, main for a server side commit
 	DuckLakeBranchChain commit_chain = DuckLakeBranchChain::Main();
 	//! Fails where the metadata transaction of the attempt does not support the writes of a branch
