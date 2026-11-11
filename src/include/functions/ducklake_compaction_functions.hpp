@@ -58,6 +58,7 @@ public:
 	vector<Value> partition_values;
 	optional_idx row_id_start;
 	CompactionType type;
+	optional_idx sort_id;
 
 public:
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override;
@@ -98,10 +99,12 @@ public:
 	                                              DuckLakeTableEntry &table, const DuckLakeTableEntry &latest_table,
 	                                              optional_ptr<DuckLakeSort> sort_data);
 	static vector<OrderByNode> ParseSortOrders(const DuckLakeSort &sort_data);
-	//! Bind ORDER BY expressions against a column list + table name (works before a table entry exists).
+	//! Bind the DuckDB dialect fields of a sort against a column list + table name (works before a table entry
+	//! exists). A field written as a partition key is computed by its partition transform, any other one as SQL.
 	static vector<BoundOrderByNode> BindSortOrders(Binder &binder, SchemaCatalogEntry &schema,
-	                                               const ColumnList &columns, const Identifier &table_name,
-	                                               TableIndex table_index, const vector<OrderByNode> &pre_bound_orders);
+	                                               const ColumnList &columns, const DuckLakeFieldData &field_data,
+	                                               const Identifier &table_name, TableIndex table_index,
+	                                               const DuckLakeSort &sort);
 	static DuckLakeTableEntry &GetLatestTableEntry(DuckLakeCatalog &catalog, DuckLakeTransaction &transaction,
 	                                               const DuckLakeTableEntry &table);
 	static unique_ptr<LogicalOperator>
@@ -111,6 +114,10 @@ public:
 	                unique_ptr<LogicalCopyToFile> &copy);
 
 private:
+	//! The table entry that files are rewritten under: the latest one, or for files kept in an older schema version
+	//! the entry at the end of that version. Its sort is the last one the files of the version can have been written
+	//! by, as a retype of a key column, which ends the version, also starts a new sort spec.
+	DuckLakeTableEntry &GetVersionTable(optional_idx schema_version);
 	optional_ptr<DuckLakeTableEntry> ResolvePartitionSpecTable(DuckLakeTableEntry &table,
 	                                                           const DuckLakeCompactionFileEntry &source_file,
 	                                                           idx_t partition_id);

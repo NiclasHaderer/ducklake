@@ -28,6 +28,7 @@
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "storage/ducklake_partition_data.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
@@ -709,10 +710,16 @@ string DuckLakeMetadataManager::DeleteFileTableColumns(bool with_ranges, bool wi
 	       (with_row_group_count ? ", row_group_count BIGINT" : "");
 }
 
+//! The columns that record the order of the rows of a file, last like the columns a migrated catalog adds
+static string DataFileOrderColumns(const DuckLakeCatalog &catalog) {
+	return catalog.SupportsDataFileOrder() ? ", sort_id BIGINT" : "";
+}
+
 string DuckLakeMetadataManager::GetDataFileTableStatement() {
 	auto &catalog = transaction.GetCatalog();
 	return "CREATE TABLE {METADATA_CATALOG}.ducklake_data_file(" +
-	       DataFileTableColumns(!catalog.SupportsFileVisibilityEvents(), catalog.SupportsV1_1Metadata()) + ");";
+	       DataFileTableColumns(!catalog.SupportsFileVisibilityEvents(), catalog.SupportsV1_1Metadata()) +
+	       DataFileOrderColumns(catalog) + ");";
 }
 
 string DuckLakeMetadataManager::GetDeleteFileTableStatement() {
@@ -933,9 +940,7 @@ string DuckLakeMetadataManager::GetCreateTableStatements() {
 	    "CREATE TABLE {METADATA_CATALOG}.ducklake_macro_parameters(macro_id BIGINT, impl_id BIGINT,column_id BIGINT, "
 	    "parameter_name VARCHAR, parameter_type VARCHAR, default_value VARCHAR, default_value_type VARCHAR);");
 	statements.push_back(GetSortInfoTableStatement());
-	statements.push_back(
-	    "CREATE TABLE {METADATA_CATALOG}.ducklake_sort_expression(sort_id BIGINT, table_id BIGINT, sort_key_index "
-	    "BIGINT, expression VARCHAR, dialect VARCHAR, sort_direction VARCHAR, null_order VARCHAR);");
+	statements.push_back(GetSortExpressionTableStatement());
 	auto &catalog = transaction.GetCatalog();
 	if (catalog.SupportsV1_1Metadata()) {
 		statements.push_back(GetViewColumnTagTableStatement());
@@ -956,6 +961,14 @@ string DuckLakeMetadataManager::GetCreateTableStatements() {
 		statements.push_back(GetSnapshotRemapTableStatement());
 	}
 	return "\n" + StringUtil::Join(statements, "\n") + "\n";
+}
+
+string DuckLakeMetadataManager::GetSortExpressionTableStatement() {
+	// the key columns come last, like the columns a migrated catalog adds
+	return "CREATE TABLE {METADATA_CATALOG}.ducklake_sort_expression(sort_id BIGINT, table_id BIGINT, sort_key_index "
+	       "BIGINT, expression VARCHAR, dialect VARCHAR, sort_direction VARCHAR, null_order VARCHAR" +
+	       string(transaction.GetCatalog().SupportsDataFileOrder() ? ", column_id BIGINT, transform VARCHAR" : "") +
+	       ");";
 }
 
 string DuckLakeMetadataManager::GetVersionString() {
@@ -2169,11 +2182,14 @@ void DuckLakeMetadataManager::MigrateV11(bool from_dev1) {
 	auto migrate_query = V2_0SnapshotAdditionsSql(layout.additions) + V2_0FileEventsSql(layout.ranges) +
 	                     V2_0RowCompanionsSql(layout.rows) + V2_0InlinedCompanionSql(layout.inlined);
 	migrate_query += V2_0SnapshotRemapSql(layout.remap);
+	// after the file events, which rename the file tables back into place
+	migrate_query += V2_0AddedColumnsSql(layout.added_columns);
 	migrate_query += V2_0LineageColumnsSql(layout.lineage);
 	migrate_query += V2_0IdCounterSql(layout.id_counter);
 	migrate_query += V2_0ColumnIdCounterSql(layout.column_id_counter);
 	migrate_query += "UPDATE {METADATA_CATALOG}.ducklake_metadata SET value = '2.0-dev1' WHERE key = 'version';\n";
 	ExecuteMigration(migrate_query, false, from_version, "2.0-dev1");
+	MigrateStableSortKeys(layout.sort_key_columns, from_version);
 }
 
 string DuckLakeMetadataManager::VisibilityEventBackfillSql(const string &visibility_table, const string &file_table,
@@ -2512,6 +2528,31 @@ DuckLakeMetadataManager::V2_0SnapshotRemap DuckLakeMetadataManager::ProbeV2_0Sna
 string DuckLakeMetadataManager::V2_0SnapshotRemapSql(const V2_0SnapshotRemap &remap) {
 	// the table starts empty, so the statement leaves a state the probe recognizes
 	return remap.has_table ? string() : GetSnapshotRemapTableStatement(true) + "\n";
+}
+
+const vector<DuckLakeMetadataManager::V2_0AddedColumn> &DuckLakeMetadataManager::V2_0AddedColumnList() {
+	static const vector<V2_0AddedColumn> COLUMNS = {{"ducklake_data_file", "sort_id", "BIGINT"},
+	                                                {"ducklake_sort_expression", "transform", "VARCHAR"}};
+	return COLUMNS;
+}
+
+DuckLakeMetadataManager::V2_0AddedColumns DuckLakeMetadataManager::ProbeV2_0AddedColumns() {
+	V2_0AddedColumns added_columns;
+	for (auto &column : V2_0AddedColumnList()) {
+		if (!HasMetadataColumn(column.table, column.column)) {
+			added_columns.missing.push_back(column);
+		}
+	}
+	return added_columns;
+}
+
+string DuckLakeMetadataManager::V2_0AddedColumnsSql(const V2_0AddedColumns &added_columns) {
+	string query;
+	for (auto &column : added_columns.missing) {
+		query += StringUtil::Format("ALTER TABLE {METADATA_CATALOG}.%s ADD COLUMN %s %s;\n", column.table,
+		                            column.column, column.type);
+	}
+	return query;
 }
 
 bool DuckLakeMetadataManager::V2_0InlinedPayload::Incomplete() const {
@@ -2883,6 +2924,8 @@ DuckLakeMetadataManager::V2_0Layout DuckLakeMetadataManager::ProbeV2_0Layout() {
 	layout.id_counter = ProbeV2_0IdCounter();
 	layout.column_id_counter = ProbeV2_0ColumnIdCounter();
 	layout.remap = ProbeV2_0SnapshotRemap();
+	layout.added_columns = ProbeV2_0AddedColumns();
+	layout.sort_key_columns = ProbeV2_0SortKeyColumns();
 	return layout;
 }
 
@@ -2908,6 +2951,10 @@ string DuckLakeMetadataManager::MissingV2_0Step() {
 	complete_layout.emplace_back("ducklake_id_counter", "next_catalog_id");
 	complete_layout.emplace_back("ducklake_column_id_counter", "next_column_id");
 	complete_layout.emplace_back("ducklake_snapshot_remap", "branch_id");
+	for (auto &column : V2_0AddedColumnList()) {
+		complete_layout.emplace_back(column.table, column.column);
+	}
+	complete_layout.emplace_back("ducklake_sort_expression", "column_id");
 	if (!Query(ColumnProbeSql(complete_layout))->HasError()) {
 		return string();
 	}
@@ -2945,6 +2992,13 @@ string DuckLakeMetadataManager::MissingV2_0Step() {
 	}
 	if (!layout.remap.has_table) {
 		return "the record of merged snapshots";
+	}
+	if (!layout.added_columns.missing.empty()) {
+		auto &column = layout.added_columns.missing[0];
+		return StringUtil::Format("the column %s of %s", column.column, column.table);
+	}
+	if (!layout.sort_key_columns.has_column_id) {
+		return "the column column_id of ducklake_sort_expression";
 	}
 	return string();
 }
@@ -3043,6 +3097,99 @@ bool DuckLakeMetadataManager::HasMetadataColumn(const string &table, const strin
 		}
 	}
 	return false;
+}
+
+//! The name the column id of the sort keys is filled under until the step renames it into place
+static constexpr const char *PENDING_SORT_KEY_COLUMN = "column_id_pending";
+
+DuckLakeMetadataManager::V2_0SortKeyColumns DuckLakeMetadataManager::ProbeV2_0SortKeyColumns() {
+	V2_0SortKeyColumns columns;
+	columns.has_column_id = HasMetadataColumn("ducklake_sort_expression", "column_id");
+	columns.has_pending_column_id = HasMetadataColumn("ducklake_sort_expression", PENDING_SORT_KEY_COLUMN);
+	return columns;
+}
+
+void DuckLakeMetadataManager::MigrateStableSortKeys(const V2_0SortKeyColumns &columns, const string &from_version) {
+	if (columns.has_column_id) {
+		return;
+	}
+	// Only the current specs of main: no data file references an older one, since files record their sort spec from
+	// 2.0 on. Their expressions name the columns as they are now, as a rename writes a new spec. The specs of other
+	// branches keep evaluating their keys as SQL, and their files record no sort id until the sort is set again.
+	auto result = Query(StringUtil::Format(R"(
+SELECT expr.sort_id, expr.sort_key_index, expr.expression, col.column_id, col.column_name, col.column_type
+FROM {METADATA_CATALOG}.ducklake_sort_info info
+JOIN {METADATA_CATALOG}.ducklake_sort_expression expr USING (sort_id)
+LEFT JOIN {METADATA_CATALOG}.ducklake_column col
+	ON col.table_id = info.table_id AND col.parent_column IS NULL AND %s
+WHERE %s AND expr.dialect = 'duckdb'
+ORDER BY expr.sort_id, expr.sort_key_index)",
+	                                       RowVisibility("col", RowKind("column"), string()),
+	                                       RowVisibility("info", RowKind("sort"), string())));
+	result->ThrowIfError("Failed to read the sort expressions while migrating to v2.0: ");
+	struct SortExpression {
+		idx_t sort_id;
+		idx_t sort_key_index;
+		string expression;
+		vector<std::tuple<FieldIndex, Identifier, LogicalType>> columns;
+	};
+	vector<SortExpression> expressions;
+	for (auto &row : *result) {
+		auto sort_id = row.GetValue<idx_t>(0);
+		auto sort_key_index = row.GetValue<idx_t>(1);
+		if (expressions.empty() || expressions.back().sort_id != sort_id ||
+		    expressions.back().sort_key_index != sort_key_index) {
+			SortExpression sort_expression;
+			sort_expression.sort_id = sort_id;
+			sort_expression.sort_key_index = sort_key_index;
+			sort_expression.expression = row.GetValue<string>(2);
+			expressions.push_back(std::move(sort_expression));
+		}
+		if (!row.IsNull(3)) {
+			expressions.back().columns.emplace_back(FieldIndex(row.GetValue<idx_t>(3)), row.GetValue<Identifier>(4),
+			                                        DuckLakeTypes::FromString(row.GetValue<string>(5)));
+		}
+	}
+	auto &context = *transaction.GetConnection().context;
+	// the column id is filled under its pending name and renamed into place last, so a stopped step starts over
+	string update_query;
+	if (!columns.has_pending_column_id) {
+		update_query += StringUtil::Format(
+		    "ALTER TABLE {METADATA_CATALOG}.ducklake_sort_expression ADD COLUMN %s BIGINT;\n", PENDING_SORT_KEY_COLUMN);
+	}
+	for (auto &sort_expression : expressions) {
+		auto parsed = Parser::GetBuiltinParser().ParseExpressionList(sort_expression.expression);
+		auto find_column = [&](const Identifier &name) -> optional<pair<FieldIndex, LogicalType>> {
+			for (auto &column : sort_expression.columns) {
+				if (std::get<1>(column) == name) {
+					return make_pair(std::get<0>(column), std::get<2>(column));
+				}
+			}
+			return nullopt;
+		};
+		if (parsed[0]->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			// Whether a list or map column is a key depends on its elements, which are not read here, so it stays
+			// an expression. Setting the sort again makes it a key.
+			auto column = find_column(parsed[0]->Cast<ColumnRefExpression>().GetColumnName());
+			if (column && column->second.IsNested()) {
+				continue;
+			}
+		}
+		auto key = DuckLakeTableEntry::GetSortKey(&context, *parsed[0], find_column);
+		if (!key) {
+			continue;
+		}
+		update_query += StringUtil::Format(
+		    "UPDATE {METADATA_CATALOG}.ducklake_sort_expression SET %s = %d, transform = %s WHERE sort_id = %d "
+		    "AND sort_key_index = %d;\n",
+		    PENDING_SORT_KEY_COLUMN, key->field_id.index,
+		    SQLString(DuckLakePartitionUtils::TransformToString(key->transform)), sort_expression.sort_id,
+		    sort_expression.sort_key_index);
+	}
+	update_query += StringUtil::Format("ALTER TABLE {METADATA_CATALOG}.ducklake_sort_expression RENAME COLUMN %s TO "
+	                                   "column_id;\n",
+	                                   PENDING_SORT_KEY_COLUMN);
+	ExecuteMigration(update_query, false, from_version, "2.0-dev1");
 }
 
 void DuckLakeMetadataManager::MigrateInlinedColumnNames(bool probe_renamed) {
@@ -3399,6 +3546,25 @@ LIMIT 1)",
 	return DuckLakeSnapshot(GetBeginSnapshotForTable(table_id), schema_version, 0, 0);
 }
 
+DuckLakeSnapshot DuckLakeMetadataManager::GetLastSnapshotOfSchemaVersion(TableIndex table_id, idx_t schema_version) {
+	auto snapshot = transaction.GetSnapshot();
+	// The next version of the table began in the snapshot that made the schema version it names, so the snapshot and
+	// the schema version before it end this one. The snapshot need not be kept, as the catalog loads at any snapshot.
+	auto result = Query(StringUtil::Format(R"(
+SELECT begin_snapshot - 1, schema_version - 1
+FROM {METADATA_CATALOG}.ducklake_schema_versions
+WHERE table_id = %d AND schema_version > %d AND begin_snapshot <= %d%s
+ORDER BY schema_version
+LIMIT 1)",
+	                                       table_id.index, schema_version, snapshot.snapshot_id,
+	                                       SchemaVersionsLineageFilter("")));
+	result->ThrowIfError("Failed to get the last snapshot of a schema version from DuckLake: ");
+	for (auto &row : *result) {
+		return DuckLakeSnapshot(row.GetValue<idx_t>(0), row.GetValue<idx_t>(1), 0, 0);
+	}
+	return snapshot;
+}
+
 string DuckLakeMetadataManager::GetNetDataFileRowCountSql(TableIndex table_id, const Identifier &inlined_deletion_table,
                                                           bool file_events, const DuckLakeBranchChain &chain,
                                                           bool require_exact, bool exclude_new_files) {
@@ -3706,13 +3872,13 @@ DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnaps
 	return BuildCatalogForSnapshot(
 	    snapshot, [this](DuckLakeSnapshot s, string q) { return Query(s, q); }, ducklake_catalog.DataPath(),
 	    ducklake_catalog.Separator(), ducklake_catalog.SupportsV1_1Metadata(), ducklake_catalog.SupportsRowVisibility(),
-	    ducklake_catalog.AttachedChain());
+	    ducklake_catalog.SupportsDataFileOrder(), ducklake_catalog.AttachedChain());
 }
 
 DuckLakeCatalogInfo DuckLakeMetadataManager::BuildCatalogForSnapshot(
     DuckLakeSnapshot snapshot, const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
     const string &base_data_path, const string &separator, bool supports_v1_1_metadata, bool row_visibility,
-    const DuckLakeBranchChain &chain) {
+    bool sort_key_columns, const DuckLakeBranchChain &chain) {
 	DuckLakeCatalogInfo catalog;
 	// load the schema information
 	string parent_schema_select = supports_v1_1_metadata ? ", parent_schema_id" : "";
@@ -3998,14 +4164,16 @@ ORDER BY part.table_id ASC, partition_id ASC, partition_key_index ASC
 	}
 
 	// load sort information
-	result = query_executor(snapshot, StringUtil::Format(R"(
-SELECT sort.sort_id, sort.table_id, sort_expr.sort_key_index, sort_expr.expression, sort_expr.dialect, sort_expr.sort_direction, sort_expr.null_order
+	string sort_key_select = sort_key_columns ? ", sort_expr.column_id, sort_expr.transform" : "";
+	result = query_executor(snapshot,
+	                        StringUtil::Format(R"(
+SELECT sort.sort_id, sort.table_id, sort_expr.sort_key_index, sort_expr.expression, sort_expr.dialect, sort_expr.sort_direction, sort_expr.null_order%s
 FROM {METADATA_CATALOG}.ducklake_sort_info sort
 JOIN {METADATA_CATALOG}.ducklake_sort_expression sort_expr USING (sort_id)
 WHERE %s
 ORDER BY sort.table_id ASC, sort.sort_id ASC, sort_expr.sort_key_index ASC
 )",
-	                                                     LiveRowFilter(row_visibility, chain, "sort", "sort")));
+	                                           sort_key_select, LiveRowFilter(row_visibility, chain, "sort", "sort")));
 	result->ThrowIfError("Failed to get sort information from DuckLake: ");
 	auto &sorts = catalog.sorts;
 	for (auto &row : *result) {
@@ -4032,7 +4200,41 @@ ORDER BY sort.table_id ASC, sort.sort_id ASC, sort_expr.sort_key_index ASC
 		auto null_order_str = row.GetValue<string>(6);
 		sort_field.null_order = (StringUtil::CIEquals(null_order_str, "NULLS_FIRST") ? OrderByNullType::NULLS_FIRST
 		                                                                             : OrderByNullType::NULLS_LAST);
+		if (sort_key_columns && !row.IsNull(7)) {
+			DuckLakePartitionField key;
+			key.field_id = FieldIndex(row.GetValue<uint64_t>(7));
+			key.transform = DuckLakePartitionUtils::ParseTransform(row.GetValue<string>(8));
+			sort_field.key = key;
+		}
 		sort_entry.fields.push_back(std::move(sort_field));
+	}
+	// A rename keeps a spec whose key follows its column, so the stored expression can name the column by an older
+	// name. Every reader of the catalog, also a REST client, which gets no keys, sees the key as the column is named
+	// at the snapshot.
+	map<TableIndex, idx_t> table_positions;
+	for (idx_t table_idx = 0; table_idx < catalog.tables.size(); table_idx++) {
+		table_positions.emplace(catalog.tables[table_idx].id, table_idx);
+	}
+	for (auto &sort_entry : sorts) {
+		auto table = table_positions.find(sort_entry.table_id);
+		for (auto &field : sort_entry.fields) {
+			if (!field.key) {
+				continue;
+			}
+			optional_ptr<const DuckLakeColumnInfo> key_column;
+			if (table != table_positions.end()) {
+				for (auto &column : catalog.tables[table->second].columns) {
+					if (column.id == field.key->field_id) {
+						key_column = column;
+					}
+				}
+			}
+			if (!key_column) {
+				field.key = nullopt;
+				continue;
+			}
+			field.expression = DuckLakePartitionUtils::GetKeyExpression(*field.key, key_column->name)->ToString();
+		}
 	}
 
 	return catalog;
@@ -8009,6 +8211,7 @@ void DuckLakeMetadataManager::WriteNewDataFilesWithAppender(DuckLakeSnapshot &co
 	Appender variant_stats_appender(connection, db_name, schema_name, "ducklake_file_variant_stats");
 
 	bool supports_v1_1_metadata = catalog.SupportsV1_1Metadata();
+	bool file_order = catalog.SupportsDataFileOrder();
 	unique_ptr<Appender> visibility_appender;
 	if (catalog.SupportsFileVisibilityEvents()) {
 		visibility_appender = make_uniq<Appender>(connection, db_name, schema_name, "ducklake_file_visibility");
@@ -8047,6 +8250,9 @@ void DuckLakeMetadataManager::WriteNewDataFilesWithAppender(DuckLakeSnapshot &co
 		AppendBigintOrNull(data_file_appender, file.max_partial_file_snapshot);
 		if (supports_v1_1_metadata) {
 			AppendBigintOrNull(data_file_appender, file.row_group_count);
+		}
+		if (file_order) {
+			AppendBigintOrNull(data_file_appender, file.sort_id);
 		}
 		data_file_appender.EndRow();
 
@@ -8158,7 +8364,7 @@ static string VariantStatsTuple(idx_t data_file_index, idx_t table_id, idx_t col
 string DuckLakeMetadataManager::WriteNewDataFilesSqlBatch(const vector<DuckLakeFileInfo> &new_files,
                                                           const vector<DuckLakePath> &resolved_paths,
                                                           bool supports_v1_1_metadata, bool file_events,
-                                                          const DuckLakeBranchChain &chain) {
+                                                          bool file_order, const DuckLakeBranchChain &chain) {
 	if (new_files.empty()) {
 		// LCOV_EXCL_START
 		return string();
@@ -8196,6 +8402,9 @@ string DuckLakeMetadataManager::WriteNewDataFilesSqlBatch(const vector<DuckLakeF
 		    file.file_size_bytes, footer_size, row_id, partition_id, encryption_key, mapping, partial_max);
 		if (supports_v1_1_metadata) {
 			data_file_value += ", " + DuckLakeUtil::OptionalIdxOrNull(file.row_group_count);
+		}
+		if (file_order) {
+			data_file_value += ", " + DuckLakeUtil::OptionalIdxOrNull(file.sort_id);
 		}
 		data_file_values.push_back(data_file_value + ")");
 		for (auto &raw_stats : file.column_stats) {
@@ -9085,28 +9294,65 @@ static unordered_map<idx_t, T> GetChangedSpecs(const vector<T> &old_specs, const
 	return new_spec_map;
 }
 
-unordered_map<idx_t, idx_t>
-DuckLakeMetadataManager::GetUnchangedPartitionIds(const vector<DuckLakePartitionInfo> &existing_partitions,
-                                                  const vector<DuckLakePartitionInfo> &new_partitions) {
-	unordered_map<idx_t, idx_t> last_partition_index;
-	unordered_set<idx_t> replaced_tables;
-	for (idx_t i = 0; i < new_partitions.size(); i++) {
-		last_partition_index[new_partitions[i].table_id.index] = i;
-		if (new_partitions[i].replaces_equal_spec) {
-			replaced_tables.insert(new_partitions[i].table_id.index);
+//! Appends the specs a commit writes and returns the tables whose current spec it ends
+template <class T, class APPEND_SPEC>
+static set<TableIndex> AppendNewSpecs(const vector<T> &existing_specs, const vector<T> &new_specs,
+                                      APPEND_SPEC &&append_spec) {
+	unordered_map<idx_t, idx_t> last_spec_index;
+	for (idx_t i = 0; i < new_specs.size(); i++) {
+		last_spec_index[new_specs[i].table_id.index] = i;
+	}
+	for (idx_t i = 0; i < new_specs.size(); i++) {
+		auto &spec = new_specs[i];
+		if (i != last_spec_index[spec.table_id.index] && !spec.fields.empty()) {
+			// Files written before another spec change in the same transaction can still reference this spec.
+			append_spec(spec, true);
 		}
 	}
-	unordered_map<idx_t, idx_t> result;
-	for (auto &existing : existing_partitions) {
-		auto entry = last_partition_index.find(existing.table_id.index);
-		if (entry == last_partition_index.end() || replaced_tables.count(existing.table_id.index)) {
+
+	auto changed_specs = GetChangedSpecs(existing_specs, new_specs);
+	for (auto &spec : new_specs) {
+		if (spec.replaces_equal_spec) {
+			changed_specs[spec.table_id.index] = new_specs[last_spec_index[spec.table_id.index]];
+		}
+	}
+	set<TableIndex> altered_tables;
+	for (auto &changed_spec : changed_specs) {
+		altered_tables.insert(changed_spec.second.table_id);
+		append_spec(changed_spec.second, false);
+	}
+	return altered_tables;
+}
+
+template <class T>
+static void AddUnchangedSpecIds(const vector<T> &existing_specs, const vector<T> &new_specs,
+                                unordered_map<idx_t, idx_t> &result) {
+	unordered_map<idx_t, idx_t> last_spec_index;
+	unordered_set<idx_t> replaced_tables;
+	for (idx_t i = 0; i < new_specs.size(); i++) {
+		last_spec_index[new_specs[i].table_id.index] = i;
+		if (new_specs[i].replaces_equal_spec) {
+			replaced_tables.insert(new_specs[i].table_id.index);
+		}
+	}
+	for (auto &existing : existing_specs) {
+		auto entry = last_spec_index.find(existing.table_id.index);
+		if (entry == last_spec_index.end() || replaced_tables.count(existing.table_id.index)) {
 			continue;
 		}
-		auto &last = new_partitions[entry->second];
+		auto &last = new_specs[entry->second];
 		if (last.id.IsValid() && existing.id.IsValid() && last == existing) {
 			result[last.id.GetIndex()] = existing.id.GetIndex();
 		}
 	}
+}
+
+unordered_map<idx_t, idx_t> DuckLakeMetadataManager::GetUnchangedSpecIds(
+    const vector<DuckLakePartitionInfo> &existing_partitions, const vector<DuckLakePartitionInfo> &new_partitions,
+    const vector<DuckLakeSortInfo> &existing_sorts, const vector<DuckLakeSortInfo> &new_sorts) {
+	unordered_map<idx_t, idx_t> result;
+	AddUnchangedSpecIds(existing_partitions, new_partitions, result);
+	AddUnchangedSpecIds(existing_sorts, new_sorts, result);
 	return result;
 }
 
@@ -9145,30 +9391,7 @@ string DuckLakeMetadataManager::WriteNewPartitionKeys(const vector<DuckLakeParti
 		}
 	};
 
-	unordered_map<idx_t, idx_t> last_partition_index;
-	for (idx_t i = 0; i < new_partitions.size(); i++) {
-		last_partition_index[new_partitions[i].table_id.index] = i;
-	}
-	for (idx_t i = 0; i < new_partitions.size(); i++) {
-		auto &partition = new_partitions[i];
-		if (i != last_partition_index[partition.table_id.index] && !partition.fields.empty()) {
-			// Files written before another partition change in the same transaction can still reference this spec.
-			append_partition(partition, true);
-		}
-	}
-
-	auto changed_specs = GetChangedSpecs(existing_partitions, new_partitions);
-	for (auto &partition : new_partitions) {
-		if (partition.replaces_equal_spec) {
-			// a bucket column changed type, so the last spec replaces the current one even with the same fields
-			changed_specs[partition.table_id.index] = new_partitions[last_partition_index[partition.table_id.index]];
-		}
-	}
-	set<TableIndex> altered_tables;
-	for (auto &new_partition : changed_specs) {
-		altered_tables.insert(new_partition.second.table_id);
-		append_partition(new_partition.second, false);
-	}
+	auto altered_tables = AppendNewSpecs(existing_partitions, new_partitions, append_partition);
 	string target = row_visibility ? "ducklake_partition_info (partition_id, table_id, begin_snapshot, branch_id)"
 	                               : "ducklake_partition_info";
 	// the ends of the replaced specs come first, the rows added below are born at the commit snapshot
@@ -9181,37 +9404,62 @@ string DuckLakeMetadataManager::WriteNewPartitionKeys(const vector<DuckLakeParti
 }
 
 string DuckLakeMetadataManager::WriteNewSortKeys(const vector<DuckLakeSortInfo> &existing_sorts,
-                                                 const vector<DuckLakeSortInfo> &new_sorts, bool row_visibility) {
+                                                 const vector<DuckLakeSortInfo> &new_sorts, bool row_visibility,
+                                                 bool sort_key_columns) {
 	if (new_sorts.empty()) {
 		return {};
 	}
 
-	set<TableIndex> altered_tables;
 	vector<string> sort_values;
+	vector<string> sort_ends;
 	vector<string> sort_expressions;
-	for (auto &new_sort : GetChangedSpecs(existing_sorts, new_sorts)) {
-		altered_tables.insert(new_sort.second.table_id);
-		if (!new_sort.second.id.IsValid()) {
+	auto append_sort = [&](const DuckLakeSortInfo &sort, bool closed) {
+		if (!sort.id.IsValid()) {
 			// dropping sort data - skip adding new values but continue to set end_snapshot on old sort
-			continue;
+			return;
 		}
-		auto sort_id = new_sort.second.id.GetIndex();
-		sort_values.push_back(StringUtil::Format("(%d, %d, {SNAPSHOT_ID}, %s)", sort_id, new_sort.second.table_id.index,
-		                                         row_visibility ? "0" : "NULL"));
-		for (auto &field : new_sort.second.fields) {
+		auto sort_id = sort.id.GetIndex();
+		if (row_visibility) {
+			// a spec closed in its own commit gets its end next to its row
+			sort_values.push_back(StringUtil::Format("(%d, %d, {SNAPSHOT_ID}, 0)", sort_id, sort.table_id.index));
+			if (closed) {
+				sort_ends.push_back(StringUtil::Format("(0, %d, 0, {SNAPSHOT_ID}, {SNAPSHOT_ID})", sort_id));
+			}
+		} else {
+			sort_values.push_back(StringUtil::Format("(%d, %d, {SNAPSHOT_ID}, %s)", sort_id, sort.table_id.index,
+			                                         closed ? "{SNAPSHOT_ID}" : "NULL"));
+		}
+		for (auto &field : sort.fields) {
 			string sort_direction = (field.sort_direction == OrderType::DESCENDING ? "DESC" : "ASC");
 			string null_order = (field.null_order == OrderByNullType::NULLS_FIRST ? "NULLS_FIRST" : "NULLS_LAST");
-			sort_expressions.push_back(StringUtil::Format("(%d, %d, %d, %s, %s, %s, %s)", sort_id,
-			                                              new_sort.second.table_id.index, field.sort_key_index,
-			                                              SQLString(field.expression), SQLString(field.dialect),
-			                                              SQLString(sort_direction), SQLString(null_order)));
+			auto sort_expression =
+			    StringUtil::Format("(%d, %d, %d, %s, %s, %s, %s", sort_id, sort.table_id.index, field.sort_key_index,
+			                       SQLString(field.expression), SQLString(field.dialect), SQLString(sort_direction),
+			                       SQLString(null_order));
+			if (sort_key_columns && field.key) {
+				sort_expression +=
+				    StringUtil::Format(", %d, %s", field.key->field_id.index,
+				                       SQLString(DuckLakePartitionUtils::TransformToString(field.key->transform)));
+			} else if (sort_key_columns) {
+				sort_expression += ", NULL, NULL";
+			}
+			sort_expressions.push_back(sort_expression + ")");
 		}
-	}
+	};
+	auto altered_tables = AppendNewSpecs(existing_sorts, new_sorts, append_sort);
 	string target =
 	    row_visibility ? "ducklake_sort_info (sort_id, table_id, begin_snapshot, branch_id)" : "ducklake_sort_info";
+	// a migration adds the key columns in another order than a new catalog creates them
+	string expression_target = "ducklake_sort_expression";
+	if (sort_key_columns) {
+		expression_target += " (sort_id, table_id, sort_key_index, expression, dialect, sort_direction, null_order, "
+		                     "column_id, transform)";
+	}
 	// the ends of the replaced sorts come first, the rows added below are born at the commit snapshot
 	return EndRowsById("sort", "table_id", altered_tables, row_visibility) + InsertValuesSql(target, sort_values) +
-	       InsertValuesSql("ducklake_sort_expression", sort_expressions);
+	       InsertValuesSql("ducklake_sort_visibility (branch_id, sort_id, row_branch_id, row_snapshot, end_snapshot)",
+	                       sort_ends) +
+	       InsertValuesSql(expression_target, sort_expressions);
 }
 
 string DuckLakeMetadataManager::WriteNewTableOptions(const vector<DuckLakeConfigOption> &new_options) {

@@ -83,6 +83,10 @@ public:
 	bool StartsPartitionSpec() const {
 		return starts_partition_spec;
 	}
+	//! Whether this entry starts a new sort spec with the same fields
+	bool StartsSortSpec() const {
+		return starts_sort_spec;
+	}
 	optional_ptr<DuckLakeSort> GetSortData() {
 		return sort_data.get();
 	}
@@ -201,15 +205,25 @@ public:
 	                                             optional_ptr<const DuckLakePartition> partition_data,
 	                                             const Identifier &table_name);
 
+	//! The transform and column name of a partition key expression; throws when the expression is not one
+	static Identifier ParsePartitionKey(ParsedExpression &expr, DuckLakeTransform &transform);
+	//! The partition key a sort expression is written as, or none for any other expression. A sort evaluates such a
+	//! key as the partition key, not as SQL, see DuckLakeSortFieldInfo::key. find_column gives the field id and type of
+	//! a column of the table by name. Without a context, the key is not checked to support the type of its column.
+	static optional<DuckLakePartitionField>
+	GetSortKey(optional_ptr<ClientContext> context, ParsedExpression &expr,
+	           const std::function<optional<pair<FieldIndex, LogicalType>>(const Identifier &)> &find_column);
 	//! Build a DuckLakePartition from raw partition expressions (allocates a transaction-local id).
 	static unique_ptr<DuckLakePartition> BuildPartitionData(DuckLakeTransaction &transaction, const ColumnList &columns,
 	                                                        DuckLakeFieldData &field_data,
 	                                                        const vector<unique_ptr<ParsedExpression>> &partition_keys);
 	//! Build a DuckLakeSort from a vector of OrderByNode (allocates a transaction-local id).
-	static unique_ptr<DuckLakeSort> BuildSortData(DuckLakeTransaction &transaction, const ColumnList &columns,
+	static unique_ptr<DuckLakeSort> BuildSortData(ClientContext &context, DuckLakeTransaction &transaction,
+	                                              const ColumnList &columns, DuckLakeFieldData &field_data,
 	                                              const vector<OrderByNode> &orders);
 	//! Build a DuckLakeSort from bare SORTED BY expressions (wraps each ASC/ORDER_DEFAULT).
-	static unique_ptr<DuckLakeSort> BuildSortData(DuckLakeTransaction &transaction, const ColumnList &columns,
+	static unique_ptr<DuckLakeSort> BuildSortData(ClientContext &context, DuckLakeTransaction &transaction,
+	                                              const ColumnList &columns, DuckLakeFieldData &field_data,
 	                                              const vector<unique_ptr<ParsedExpression>> &sort_keys);
 
 private:
@@ -221,6 +235,8 @@ private:
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, SetPartitionedByInfo &info);
 	//! Whether a bucket column of the new spec changed its bucket type since the last commit
 	bool BucketTypesChanged(DuckLakeTransaction &transaction, DuckLakeTableEntry &table);
+	//! Whether a key column of the stable sort spec of table was retyped since the last commit
+	bool SortKeysRetyped(DuckLakeTransaction &transaction, const DuckLakeTableEntry &table);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction, SetNotNullInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, DropNotNullInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
@@ -232,12 +248,14 @@ private:
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, RemoveFieldInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, RenameFieldInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, SetDefaultInfo &info);
-	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, SetSortedByInfo &info);
+	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
+	                                    SetSortedByInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
 	                                    SetTableOptionsInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
 	                                    ResetTableOptionsInfo &info);
-	//! The entry with the new root field of a column, which starts a new partition spec when bucket hashes change
+	//! The entry with the new root field of a column, which starts a new partition spec when bucket hashes change and
+	//! a new sort spec when the column is a key of a stable sort spec
 	unique_ptr<CatalogEntry> AlterColumnType(DuckLakeTransaction &transaction, CreateTableInfo &info,
 	                                         ColumnDefinition &col, unique_ptr<DuckLakeFieldId> new_root_id,
 	                                         unique_ptr<ColumnChangeInfo> change_info,
@@ -267,6 +285,7 @@ private:
 	unique_ptr<DuckLakePartition> partition_data;
 	bool starts_partition_spec = false;
 	unique_ptr<DuckLakeSort> sort_data;
+	bool starts_sort_spec = false;
 	map<string, string> table_options;
 	// only set for REMOVED_COLUMN
 	unique_ptr<ColumnChangeInfo> changed_fields;

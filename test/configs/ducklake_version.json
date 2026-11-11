@@ -75,6 +75,25 @@
       ]
     },
     {
+      "reason": "Data files record their sort spec from DuckLake 2.0 on, a catalog pinned to 1.0 has no sort_id column",
+      "paths": [
+        "test/sql/migration/v20_data_file_order_migration.test",
+        "test/sql/retry/sort_spec_commit_retry.test",
+        "test/sql/sorted_table/data_file_sort_id_stable.test",
+        "test/sql/sorted_table/sort_key_types.test",
+        "test/sql/sorted_table/sort_spec_retype.test",
+        "test/sql/sorted_table/data_file_sort_id.test",
+        "test/sql/sorted_table/merge_adjacent_sorted_old_schema.test"
+      ]
+    },
+    {
+      "reason": "The test reads the end of a sort spec from ducklake_sort_visibility, which only DuckLake 2.0 creates, a catalog pinned to 1.0 ends it in ducklake_sort_info",
+      "paths": [
+        "test/sql/create_table_inline_partition_sort/create_table_inline_basic.test",
+        "test/sql/create_table_inline_partition_sort/create_table_inline_transactions.test"
+      ]
+    },
+    {
       "reason": "Time travel by timestamp checks the expired_snapshot changes that expiries write from DuckLake 2.0 on, a catalog pinned to 1.0 writes none",
       "paths": [
         "test/sql/time_travel/at_timestamp_expired_snapshots.test",

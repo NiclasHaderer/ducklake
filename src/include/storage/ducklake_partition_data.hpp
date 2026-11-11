@@ -14,6 +14,8 @@
 
 namespace duckdb {
 class BaseStatistics;
+class Identifier;
+class ParsedExpression;
 class DuckLakeFieldData;
 class DuckLakeTableEntry;
 class LogicalCopyToFile;
@@ -53,9 +55,7 @@ struct DuckLakePartitionField {
 
 struct DuckLakePartition {
 	idx_t partition_id = 0;
-	//! The transaction-local id this partition was assigned when it was created. Data files written in
-	//! the same transaction reference this id. Commit attempts overwrite partition_id with the id of
-	//! that attempt, so on retry the data-file remap must key off the original transaction-local id.
+	//! The id the data files of this transaction reference, see CommitSpecId
 	optional_idx local_partition_id;
 	vector<DuckLakePartitionField> fields;
 };
@@ -66,6 +66,9 @@ struct DuckLakePartitionUtils {
 	//! The transform as the catalog stores it, the name of its type or bucket(N)
 	static string TransformToString(const DuckLakeTransform &transform);
 	static DuckLakeTransform ParseTransform(string transform);
+	//! The key as it is written in SQL, e.g. year(ts)
+	static unique_ptr<ParsedExpression> GetKeyExpression(const DuckLakePartitionField &field,
+	                                                     const Identifier &column_name);
 
 	//! Get the hive partition key name for a partition field, while also resolving name collisions e.g., year_dt
 	static string GetPartitionKeyName(DuckLakeTransformType transform_type, const string &field_name,

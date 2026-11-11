@@ -463,6 +463,7 @@ public:
 	                            const string &snapshot);
 	virtual string GetFileColumnStatsTableStatement();
 	virtual string GetTableColumnStatsTableStatement();
+	virtual string GetSortExpressionTableStatement();
 	//! Get the version string written to ducklake_metadata
 	virtual string GetVersionString();
 	virtual DuckLakeMetadata LoadDuckLake();
@@ -527,7 +528,7 @@ public:
 	BuildCatalogForSnapshot(DuckLakeSnapshot snapshot,
 	                        const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
 	                        const string &base_data_path, const string &separator, bool supports_v1_1_metadata,
-	                        bool row_visibility, const DuckLakeBranchChain &chain);
+	                        bool row_visibility, bool sort_key_columns, const DuckLakeBranchChain &chain);
 	//! The global stats of every table of the snapshot, or of the given tables
 	virtual vector<DuckLakeGlobalStatsInfo> GetGlobalTableStats(DuckLakeSnapshot snapshot,
 	                                                            const vector<TableIndex> &table_ids = {});
@@ -567,6 +568,8 @@ public:
 	virtual idx_t GetBeginSnapshotForSchemaVersion(TableIndex table_id, idx_t schema_version);
 	//! The snapshot that loads a table at a schema version, on a branch through the version rows of main alone
 	DuckLakeSnapshot GetSnapshotForSchemaVersion(TableIndex table_id, idx_t schema_version);
+	//! The last snapshot of a schema version of a table, the snapshot of the transaction for its latest version
+	DuckLakeSnapshot GetLastSnapshotOfSchemaVersion(TableIndex table_id, idx_t schema_version);
 	virtual DuckLakeTableSchemaVersions GetTableSchemaVersions(TableIndex table_id, DuckLakeSnapshot snapshot);
 	//! The net row count of the data files that were committed before the snapshot's next file id
 	virtual idx_t GetNetDataFileRowCount(TableIndex table_id, DuckLakeSnapshot snapshot);
@@ -634,14 +637,17 @@ public:
 	//! via GetCatalogForSnapshot) since the diff is computed against it.
 	static string WriteNewPartitionKeys(const vector<DuckLakePartitionInfo> &existing_partitions,
 	                                    const vector<DuckLakePartitionInfo> &new_partitions, bool row_visibility);
-	//! Maps the id of a last new spec that equals the committed spec, which is not written, to the committed id
-	static unordered_map<idx_t, idx_t>
-	GetUnchangedPartitionIds(const vector<DuckLakePartitionInfo> &existing_partitions,
-	                         const vector<DuckLakePartitionInfo> &new_partitions);
+	//! Maps the id of a last new partition or sort spec that equals the committed spec, which is not written, to the
+	//! committed id
+	static unordered_map<idx_t, idx_t> GetUnchangedSpecIds(const vector<DuckLakePartitionInfo> &existing_partitions,
+	                                                       const vector<DuckLakePartitionInfo> &new_partitions,
+	                                                       const vector<DuckLakeSortInfo> &existing_sorts,
+	                                                       const vector<DuckLakeSortInfo> &new_sorts);
 	//! Emits the sort-key diff SQL. Caller supplies the existing sort state (fetched via
 	//! GetCatalogForSnapshot) since the diff is computed against it.
 	static string WriteNewSortKeys(const vector<DuckLakeSortInfo> &existing_sorts,
-	                               const vector<DuckLakeSortInfo> &new_sorts, bool row_visibility);
+	                               const vector<DuckLakeSortInfo> &new_sorts, bool row_visibility,
+	                               bool sort_key_columns);
 	static string WriteDroppedColumns(const vector<DuckLakeDroppedColumn> &dropped_columns, bool row_visibility);
 	//! Formats a column set as a SQL list of (table_id, column_id) rows
 	static string WriteColumnIdPairs(const map<TableIndex, set<FieldIndex>> &columns);
@@ -664,7 +670,7 @@ public:
 	//! same order) since path policy differs across callers (schema-relative vs. always-absolute).
 	static string WriteNewDataFilesSqlBatch(const vector<DuckLakeFileInfo> &new_files,
 	                                        const vector<DuckLakePath> &resolved_paths, bool supports_v1_1_metadata,
-	                                        bool file_events, const DuckLakeBranchChain &chain);
+	                                        bool file_events, bool file_order, const DuckLakeBranchChain &chain);
 	//! Opt-in fast-path: if this backend supports the DuckDB Appender API, write the files directly
 	bool TryAppendDataFiles(DuckLakeSnapshot &commit_snapshot, const vector<DuckLakeFileInfo> &new_files,
 	                        const vector<DuckLakeTableInfo> &new_tables);
@@ -955,6 +961,17 @@ public:
 	//! The branch 0 events of the ranges a file table holds inline
 	static string VisibilityEventBackfillSql(const string &visibility_table, const string &file_table,
 	                                         const string &file_id_column);
+	//! The column of the sort expressions that records the column of a key written as a partition key, probed so an
+	//! interrupted step resumes
+	struct V2_0SortKeyColumns {
+		bool has_column_id = false;
+		bool has_pending_column_id = false;
+	};
+	V2_0SortKeyColumns ProbeV2_0SortKeyColumns();
+	//! Adds the column id of the sort keys and records the column and transform of the current sort keys of main that
+	//! are written as partition keys. It reads the 2.0 layout and the transform column that the added columns step
+	//! adds, so it runs after the other steps.
+	void MigrateStableSortKeys(const V2_0SortKeyColumns &columns, const string &from_version);
 	static string GetSnapshotTagTableStatement();
 	static string GetBranchTableStatement();
 	//! The record of the snapshots that merges renumbered
@@ -1206,6 +1223,20 @@ public:
 	V2_0SnapshotRemap ProbeV2_0SnapshotRemap();
 	//! Creates the record of the merged snapshots when the catalog lacks it
 	static string V2_0SnapshotRemapSql(const V2_0SnapshotRemap &remap);
+	//! A column 2.0 adds to a table of the previous layout, NULL for the rows the table holds
+	struct V2_0AddedColumn {
+		string table;
+		string column;
+		string type;
+	};
+	//! The columns 2.0 adds, last in their tables like in a new catalog
+	static const vector<V2_0AddedColumn> &V2_0AddedColumnList();
+	//! The added columns the catalog lacks, probed so an interrupted step resumes
+	struct V2_0AddedColumns {
+		vector<V2_0AddedColumn> missing;
+	};
+	V2_0AddedColumns ProbeV2_0AddedColumns();
+	static string V2_0AddedColumnsSql(const V2_0AddedColumns &added_columns);
 	//! The shape of the catalog against the steps of 2.0, one probe of the metadata schema
 	struct V2_0Layout {
 		V2_0SnapshotAdditions additions;
@@ -1216,6 +1247,8 @@ public:
 		V2_0IdCounter id_counter;
 		V2_0ColumnIdCounter column_id_counter;
 		V2_0SnapshotRemap remap;
+		V2_0AddedColumns added_columns;
+		V2_0SortKeyColumns sort_key_columns;
 	};
 	V2_0Layout ProbeV2_0Layout();
 	//! Refuses the names and columns the inlined step cannot take and the inlined rows it does not convert
