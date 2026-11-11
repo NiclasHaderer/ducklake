@@ -31,11 +31,11 @@ ALTER TABLE lake.t SET SORTED BY (a);
 statement ok
 COMMIT
 
-# the transaction committed a single sort spec row
-query I
-SELECT count(*) FROM meta.ducklake_sort_info
+# the first set spec and the last one are both rows of the one snapshot, as files of the transaction can reference both
+query II
+SELECT count(*), count(DISTINCT begin_snapshot) FROM meta.ducklake_sort_info
 ----
-1
+2	1
 
 statement ok
 INSERT INTO lake.t VALUES (3), (1), (2);
@@ -110,13 +110,13 @@ ALTER TABLE lake.v RESET PARTITIONED BY;
 statement ok
 COMMIT
 
-# v has no sort row, its single partition row is the set spec that the reset ended
+# the single sort row and the single partition row of v are the set specs that the resets ended
 query II
 SELECT (SELECT count(*) FROM meta.ducklake_sort_info WHERE table_id = v.table_id),
     (SELECT count(*) FROM meta.ducklake_partition_info WHERE table_id = v.table_id)
 FROM meta.ducklake_table v WHERE table_name = 'v'
 ----
-0	1
+1	1
 
 statement ok
 INSERT INTO lake.v VALUES (3), (1), (2);
