@@ -76,8 +76,9 @@ DuckLakeInsert::DuckLakeInsert(PhysicalPlan &physical_plan, const vector<Logical
 //===--------------------------------------------------------------------===//
 // States
 //===--------------------------------------------------------------------===//
-DuckLakeInsertGlobalState::DuckLakeInsertGlobalState(DuckLakeTableEntry &table)
-    : table(table), total_insert_count(0), not_null_fields(table.GetNotNullFields()) {
+DuckLakeInsertGlobalState::DuckLakeInsertGlobalState(ClientContext &context, DuckLakeTableEntry &table)
+    : table(table), write_id(DuckLakeTransaction::Get(context, table.catalog).GetLocalCatalogId()),
+      total_insert_count(0), not_null_fields(table.GetNotNullFields()) {
 }
 
 unique_ptr<GlobalSinkState> DuckLakeInsert::GetGlobalSinkState(ClientContext &context) const {
@@ -98,7 +99,7 @@ unique_ptr<GlobalSinkState> DuckLakeInsert::GetGlobalSinkState(ClientContext &co
 		// INSERT INTO
 		table_ptr = table;
 	}
-	return make_uniq<DuckLakeInsertGlobalState>(*table_ptr);
+	return make_uniq<DuckLakeInsertGlobalState>(context, *table_ptr);
 }
 
 //===--------------------------------------------------------------------===//
@@ -185,6 +186,7 @@ void DuckLakeInsert::AddWrittenFiles(DuckLakeInsertGlobalState &global_state, Da
 		data_file.encryption_key = encryption_key;
 		data_file.partition_id = partition_id;
 		data_file.sort_id = sort_id;
+		data_file.write_id = global_state.write_id;
 
 		// extract the column stats
 		auto column_stats = chunk.GetValue(4, r);

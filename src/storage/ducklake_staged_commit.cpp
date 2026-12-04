@@ -37,7 +37,7 @@ static const StagedTableDef STAGED_TABLES[] = {
      "record_count BIGINT, file_size_bytes BIGINT, footer_size BIGINT, "
      "row_id_start BIGINT, partition_id BIGINT, encryption_key VARCHAR, "
      "mapping_id UBIGINT, partial_max BIGINT, begin_snapshot BIGINT, "
-     "compaction_id BIGINT, row_group_count BIGINT, created_by_ducklake BOOLEAN, sort_id BIGINT"},
+     "compaction_id BIGINT, row_group_count BIGINT, created_by_ducklake BOOLEAN, sort_id BIGINT, write_id BIGINT"},
     {DuckLakeStagedTableType::DATA_FILE_COLUMN_STATS, "ducklake_staged_data_file_column_stats",
      "data_file_id BIGINT, table_id BIGINT, column_id BIGINT, " STAGED_STAT_COLUMNS},
     {DuckLakeStagedTableType::DATA_FILE_PARTITION, "ducklake_staged_data_file_partition",
@@ -144,14 +144,14 @@ static string ColumnStatsValues(const DuckLakeColumnStats &s) {
 static void StageDataFile(StagedRows &staged, const DuckLakeDataFile &file, idx_t local_file_id, TableIndex table_id,
                           idx_t file_order, const string &compaction_id_literal) {
 	staged[DuckLakeStagedTableType::DATA_FILE].push_back(StringUtil::Format(
-	    "(%llu, %llu, %llu, %s, false, 'parquet', %llu, %llu, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+	    "(%llu, %llu, %llu, %s, false, 'parquet', %llu, %llu, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
 	    local_file_id, table_id.index, file_order, SQLString(file.file_name), file.row_count, file.file_size_bytes,
 	    DuckLakeUtil::OptionalIdxOrNull(file.footer_size), DuckLakeUtil::OptionalIdxOrNull(file.flush_row_id_start),
 	    DuckLakeUtil::OptionalIdxOrNull(file.partition_id), DuckLakeUtil::EncryptionKeyLiteral(file.encryption_key),
 	    DuckLakeUtil::MappingIdOrNull(file.mapping_id), DuckLakeUtil::OptionalIdxOrNull(file.max_partial_file_snapshot),
 	    DuckLakeUtil::OptionalIdxOrNull(file.begin_snapshot), compaction_id_literal,
 	    DuckLakeUtil::OptionalIdxOrNull(file.row_group_count), DuckLakeUtil::BoolLiteral(file.created_by_ducklake),
-	    DuckLakeUtil::OptionalIdxOrNull(file.sort_id)));
+	    DuckLakeUtil::OptionalIdxOrNull(file.sort_id), DuckLakeUtil::OptionalIdxOrNull(file.write_id)));
 	for (auto &stat : file.column_stats) {
 		staged[DuckLakeStagedTableType::DATA_FILE_COLUMN_STATS].push_back(StringUtil::Format(
 		    "(%llu, %llu, %llu, %s)", local_file_id, table_id.index, stat.first.index, ColumnStatsValues(stat.second)));

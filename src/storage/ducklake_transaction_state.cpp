@@ -1089,6 +1089,10 @@ DuckLakeFileInfo DuckLakeTransactionState::GetNewDataFile(const DuckLakeDataFile
 		}
 	}
 	commit_state.RemapMappingIndex(data_file.mapping_id);
+	if (file.write_id.IsValid()) {
+		data_file.write_id =
+		    commit_state.committed_write_ids.emplace(file.write_id.GetIndex(), data_file.id.index).first->second;
+	}
 	return data_file;
 }
 
