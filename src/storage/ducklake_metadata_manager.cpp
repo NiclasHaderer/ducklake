@@ -712,7 +712,7 @@ string DuckLakeMetadataManager::DeleteFileTableColumns(bool with_ranges, bool wi
 
 //! The columns that record the order of the rows of a file, last like the columns a migrated catalog adds
 static string DataFileOrderColumns(const DuckLakeCatalog &catalog) {
-	return catalog.SupportsDataFileOrder() ? ", sort_id BIGINT" : "";
+	return catalog.SupportsDataFileOrder() ? ", sort_id BIGINT, write_id BIGINT" : "";
 }
 
 string DuckLakeMetadataManager::GetDataFileTableStatement() {
@@ -2532,6 +2532,7 @@ string DuckLakeMetadataManager::V2_0SnapshotRemapSql(const V2_0SnapshotRemap &re
 
 const vector<DuckLakeMetadataManager::V2_0AddedColumn> &DuckLakeMetadataManager::V2_0AddedColumnList() {
 	static const vector<V2_0AddedColumn> COLUMNS = {{"ducklake_data_file", "sort_id", "BIGINT"},
+	                                                {"ducklake_data_file", "write_id", "BIGINT"},
 	                                                {"ducklake_sort_expression", "transform", "VARCHAR"}};
 	return COLUMNS;
 }
@@ -8322,6 +8323,7 @@ void DuckLakeMetadataManager::WriteNewDataFilesWithAppender(DuckLakeSnapshot &co
 		}
 		if (file_order) {
 			AppendBigintOrNull(data_file_appender, file.sort_id);
+			AppendBigintOrNull(data_file_appender, file.write_id);
 		}
 		data_file_appender.EndRow();
 
@@ -8473,7 +8475,8 @@ string DuckLakeMetadataManager::WriteNewDataFilesSqlBatch(const vector<DuckLakeF
 			data_file_value += ", " + DuckLakeUtil::OptionalIdxOrNull(file.row_group_count);
 		}
 		if (file_order) {
-			data_file_value += ", " + DuckLakeUtil::OptionalIdxOrNull(file.sort_id);
+			data_file_value += ", " + DuckLakeUtil::OptionalIdxOrNull(file.sort_id) + ", " +
+			                   DuckLakeUtil::OptionalIdxOrNull(file.write_id);
 		}
 		data_file_values.push_back(data_file_value + ")");
 		for (auto &raw_stats : file.column_stats) {
