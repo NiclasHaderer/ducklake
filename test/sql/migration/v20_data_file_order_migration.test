@@ -28,6 +28,9 @@ statement ok
 ALTER TABLE meta.ducklake_data_file DROP COLUMN sort_id
 
 statement ok
+ALTER TABLE meta.ducklake_data_file DROP COLUMN write_id
+
+statement ok
 DETACH dl
 
 statement error
@@ -39,19 +42,19 @@ statement ok
 ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
     AUTOMATIC_MIGRATION TRUE, DATA_INLINING_ROW_LIMIT 0)
 
-# the files written before the migration have an unknown order
-query II
-SELECT count(*), count(sort_id) FROM meta.ducklake_data_file
+# the files written before the migration have an unknown order and write
+query III
+SELECT count(*), count(sort_id), count(write_id) FROM meta.ducklake_data_file
 ----
-1	0
+1	0	0
 
 statement ok
 INSERT INTO dl.t VALUES (4), (3)
 
-query II
-SELECT count(*), count(sort_id) FROM meta.ducklake_data_file
+query III
+SELECT count(*), count(sort_id), count(write_id) FROM meta.ducklake_data_file
 ----
-2	1
+2	1	1
 
 query I
 SELECT i FROM dl.t ORDER BY i

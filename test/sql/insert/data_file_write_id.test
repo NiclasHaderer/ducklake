@@ -1,0 +1,193 @@
+# name: test/sql/insert/data_file_write_id.test
+# description: the files that one copy writes share a write_id, the data_file_id of the first of them
+# group: [insert]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/data_file_write_id', METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+statement ok
+CREATE TABLE t(i BIGINT, s VARCHAR)
+
+statement ok
+SET ducklake_target_file_size = '10KB'
+
+# one insert that rotates files writes them all under one write_id
+statement ok
+INSERT INTO t SELECT i, concat('thisisalongstring', i) FROM range(500000) r(i)
+
+query III
+SELECT count(*) > 1, count(DISTINCT write_id), bool_and(write_id = (SELECT min(data_file_id) FROM meta.ducklake_data_file)) FROM meta.ducklake_data_file
+----
+true	1	true
+
+statement ok
+SET VARIABLE first_write = (SELECT min(write_id) FROM meta.ducklake_data_file)
+
+statement ok
+SET VARIABLE t_id = (SELECT table_id FROM meta.ducklake_table WHERE table_name = 't')
+
+# two inserts in one transaction are two writes
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO t SELECT i, concat('thisisalongstring', i) FROM range(20000) r(i)
+
+statement ok
+INSERT INTO t SELECT i, concat('thisisalongstring', i) FROM range(20000) r(i)
+
+statement ok
+COMMIT
+
+query I
+SELECT count(DISTINCT write_id) FROM meta.ducklake_data_file WHERE write_id <> getvariable('first_write')
+----
+2
+
+# a write that deletes its own first file takes the id of its first committed file
+statement ok
+SET threads = 1
+
+statement ok
+CREATE TABLE d(i BIGINT, s VARCHAR)
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO d SELECT i, concat('thisisalongstring', i) FROM range(500000) r(i)
+
+statement ok
+SET VARIABLE first_local_file = (SELECT filename FROM d WHERE i = 0)
+
+query I
+DELETE FROM d WHERE filename = getvariable('first_local_file')
+----
+<REGEX>:[1-9][0-9]*
+
+statement ok
+COMMIT
+
+query I
+SELECT min(i) > 0 FROM d
+----
+true
+
+query III
+SELECT count(*) > 0, count(DISTINCT write_id), bool_and(write_id = (SELECT min(data_file_id) FROM meta.ducklake_data_file JOIN meta.ducklake_table USING (table_id) WHERE table_name = 'd')) FROM meta.ducklake_data_file JOIN meta.ducklake_table USING (table_id) WHERE table_name = 'd'
+----
+true	1	true
+
+query I
+SELECT count(*) FROM meta.ducklake_data_file WHERE path LIKE '%' || parse_filename(getvariable('first_local_file'))
+----
+0
+
+statement ok
+RESET threads
+
+# one insert into several partitions is one write
+statement ok
+CREATE TABLE p(part INTEGER, i INTEGER)
+
+statement ok
+ALTER TABLE p SET PARTITIONED BY (part)
+
+statement ok
+INSERT INTO p VALUES (1, 1), (2, 2), (3, 3)
+
+query III
+SELECT count(*), count(DISTINCT write_id), bool_and(write_id = (SELECT min(data_file_id) FROM meta.ducklake_data_file JOIN meta.ducklake_table USING (table_id) WHERE table_name = 'p')) FROM meta.ducklake_data_file JOIN meta.ducklake_table USING (table_id) WHERE table_name = 'p'
+----
+3	1	true
+
+# a compaction is a write of its own
+statement ok
+SET ducklake_target_file_size = '512MB'
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 't')
+
+query II
+SELECT count(*), count(DISTINCT write_id) FROM meta.ducklake_data_file WHERE table_id = getvariable('t_id') AND data_file_id NOT IN (SELECT data_file_id FROM meta.ducklake_file_visibility WHERE is_delete)
+----
+1	1
+
+query I
+SELECT write_id > getvariable('first_write') FROM meta.ducklake_data_file WHERE table_id = getvariable('t_id') AND data_file_id NOT IN (SELECT data_file_id FROM meta.ducklake_file_visibility WHERE is_delete)
+----
+true
+
+# flushing inlined data writes too
+statement ok
+CREATE TABLE inl(i INTEGER)
+
+statement ok
+CALL dl.set_option('data_inlining_row_limit', 10, table_name => 'inl')
+
+statement ok
+INSERT INTO inl VALUES (1), (2)
+
+statement ok
+CALL ducklake_flush_inlined_data('dl', table_name => 'inl')
+
+query I
+SELECT count(*) FROM meta.ducklake_data_file JOIN meta.ducklake_table USING (table_id) WHERE table_name = 'inl' AND write_id = data_file_id
+----
+1
+
+# a file DuckLake did not write has none
+statement ok
+COPY (SELECT 42::BIGINT AS i, 'x' AS s) TO '{DATA_PATH}/data_file_write_id_added.parquet'
+
+statement ok
+CALL ducklake_add_data_files('dl', 't', '{DATA_PATH}/data_file_write_id_added.parquet')
+
+query I
+SELECT write_id IS NULL FROM meta.ducklake_data_file WHERE path LIKE '%data_file_write_id_added.parquet'
+----
+true
+
+# one merge over two tables runs a copy per table, and each copy is a write
+statement ok
+CREATE TABLE m1(i INTEGER)
+
+statement ok
+CREATE TABLE m2(i INTEGER)
+
+statement ok
+INSERT INTO m1 VALUES (1)
+
+statement ok
+INSERT INTO m1 VALUES (2)
+
+statement ok
+INSERT INTO m2 VALUES (1)
+
+statement ok
+INSERT INTO m2 VALUES (2)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl')
+
+query II
+SELECT count(*), count(DISTINCT write_id) FROM meta.ducklake_data_file JOIN meta.ducklake_table USING (table_id) WHERE table_name IN ('m1', 'm2') AND data_file_id NOT IN (SELECT data_file_id FROM meta.ducklake_file_visibility WHERE is_delete)
+----
+2	2
+
+# every write_id is the data_file_id of the first file of its write
+query I
+SELECT bool_and(write_id = first_file) FROM (SELECT write_id, min(data_file_id) AS first_file FROM meta.ducklake_data_file WHERE write_id IS NOT NULL GROUP BY write_id)
+----
+true

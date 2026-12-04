@@ -69,10 +69,13 @@
       ]
     },
     {
-      "reason": "Data files record their sort spec from DuckLake 2.0 on, a catalog pinned to 1.0 has no sort_id column",
+      "reason": "Data files record their sort spec and write from DuckLake 2.0 on, a catalog pinned to 1.0 has no sort_id or write_id column",
       "paths": [
+        "test/sql/insert/data_file_write_id.test",
         "test/sql/migration/v20_data_file_order_migration.test",
         "test/sql/retry/sort_spec_commit_retry.test",
+        "test/sql/retry/write_id_commit_retry.test",
+        "test/sql/sorted_table/sorted_write_files_disjoint.test",
         "test/sql/sorted_table/data_file_sort_id.test"
       ]
     },
