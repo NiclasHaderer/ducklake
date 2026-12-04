@@ -13,6 +13,11 @@ string DuckLakeMetadataManagerV2_0<Base>::GetCreateTableStatements() {
 }
 
 template <typename Base>
+string DuckLakeMetadataManagerV2_0<Base>::GetColumnMappingTableStatement() {
+	return DuckLakeMetadataManager::GetColumnMappingTableStatementV2_0();
+}
+
+template <typename Base>
 string DuckLakeMetadataManagerV2_0<Base>::GetVersionString() {
 	constexpr auto VERSION = DuckLakeVersion::V2_0_DEV1;
 	return DuckLakeVersionToString(VERSION);

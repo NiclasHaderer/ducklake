@@ -336,6 +336,10 @@ string DuckLakeMetadataManager::GetTableColumnStatsTableStatement() {
 	       "contains_null BOOLEAN, contains_nan BOOLEAN, min_value VARCHAR, max_value VARCHAR, extra_stats VARCHAR);";
 }
 
+string DuckLakeMetadataManager::GetColumnMappingTableStatement() {
+	return "CREATE TABLE {METADATA_CATALOG}.ducklake_column_mapping(mapping_id BIGINT, table_id BIGINT, type VARCHAR);";
+}
+
 string DuckLakeMetadataManager::GetCreateTableStatements() {
 	vector<string> statements;
 	statements.push_back("CREATE TABLE {METADATA_CATALOG}.ducklake_metadata(key VARCHAR NOT NULL, value VARCHAR NOT "
@@ -380,8 +384,7 @@ string DuckLakeMetadataManager::GetCreateTableStatements() {
 	                     "path VARCHAR, path_is_relative BOOLEAN, schedule_start TIMESTAMPTZ);");
 	statements.push_back("CREATE TABLE {METADATA_CATALOG}.ducklake_inlined_data_tables(table_id BIGINT, table_name "
 	                     "VARCHAR, schema_version BIGINT);");
-	statements.push_back(
-	    "CREATE TABLE {METADATA_CATALOG}.ducklake_column_mapping(mapping_id BIGINT, table_id BIGINT, type VARCHAR);");
+	statements.push_back(GetColumnMappingTableStatement());
 	statements.push_back("CREATE TABLE {METADATA_CATALOG}.ducklake_name_mapping(mapping_id BIGINT, column_id BIGINT, "
 	                     "source_name VARCHAR, target_field_id BIGINT, parent_column BIGINT, is_partition BOOLEAN);");
 	statements.push_back("CREATE TABLE {METADATA_CATALOG}.ducklake_schema_versions(begin_snapshot BIGINT, "
@@ -694,8 +697,30 @@ string DuckLakeMetadataManager::GetSnapshotTagTableStatement() {
 	       "begin_snapshot BIGINT, end_snapshot BIGINT, expires_at TIMESTAMPTZ);";
 }
 
+string DuckLakeMetadataManager::GetColumnMappingTableStatementV2_0() {
+	return "CREATE TABLE {METADATA_CATALOG}.ducklake_column_mapping(mapping_id BIGINT PRIMARY KEY, table_id BIGINT, "
+	       "type VARCHAR);";
+}
+
 void DuckLakeMetadataManager::MigrateV11() {
+	auto duplicates = Query(R"(
+SELECT mapping_id FROM {METADATA_CATALOG}.ducklake_column_mapping GROUP BY mapping_id HAVING COUNT(*) > 1
+ORDER BY mapping_id LIMIT 1)");
+	duplicates->ThrowIfError("Failed to migrate DuckLake from v1.1 to v2.0-dev1: ");
+	for (auto &row : *duplicates) {
+		throw InvalidInputException(
+		    "Failed to migrate DuckLake from v1.1 to v2.0-dev1: mapping_id %d appears more than once in "
+		    "ducklake_column_mapping, so the data files that reference it have no unique name map. Attach the catalog "
+		    "with DUCKLAKE_VERSION '1.1' to keep using it without migrating",
+		    row.GetValue<int64_t>(0));
+	}
+	// rebuilt instead of altered, since not every metadata backend can add a primary key to an existing table
 	auto migrate_query = GetSnapshotTagTableStatement() + R"(
+ALTER TABLE {METADATA_CATALOG}.ducklake_column_mapping RENAME TO ducklake_column_mapping_v1_1;
+)" + GetColumnMappingTableStatementV2_0() +
+	                     R"(
+INSERT INTO {METADATA_CATALOG}.ducklake_column_mapping SELECT mapping_id, table_id, type FROM {METADATA_CATALOG}.ducklake_column_mapping_v1_1;
+DROP TABLE {METADATA_CATALOG}.ducklake_column_mapping_v1_1;
 UPDATE {METADATA_CATALOG}.ducklake_metadata SET value = '2.0-dev1' WHERE key = 'version';
 )";
 	ExecuteMigration(migrate_query, false, "1.1", "2.0-dev1");
