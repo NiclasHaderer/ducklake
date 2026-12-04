@@ -697,6 +697,7 @@ string DuckLakeMetadataManager::GetSnapshotTagTableStatement() {
 void DuckLakeMetadataManager::MigrateV11() {
 	auto migrate_query = GetSnapshotTagTableStatement() + R"(
 ALTER TABLE {METADATA_CATALOG}.ducklake_data_file ADD COLUMN {IF_NOT_EXISTS} sort_id BIGINT;
+ALTER TABLE {METADATA_CATALOG}.ducklake_data_file ADD COLUMN {IF_NOT_EXISTS} write_id BIGINT;
 UPDATE {METADATA_CATALOG}.ducklake_metadata SET value = '2.0-dev1' WHERE key = 'version';
 )";
 	ExecuteMigration(migrate_query, false, "1.1", "2.0-dev1");
@@ -4568,7 +4569,7 @@ string DuckLakeMetadataManager::WriteNewDataFilesWithAppender(DuckLakeSnapshot &
 		// ducklake_data_file columns:
 		// data_file_id, table_id, begin_snapshot, end_snapshot, file_order, path, path_is_relative,
 		// file_format, record_count, file_size_bytes, footer_size, row_id_start, partition_id,
-		// encryption_key, mapping_id, partial_max, row_group_count (>= 1.1), sort_id (>= 2.0)
+		// encryption_key, mapping_id, partial_max, row_group_count (>= 1.1), sort_id, write_id (>= 2.0)
 		data_file_appender.BeginRow();
 		data_file_appender.Append<int64_t>(data_file_index);                            // data_file_id
 		data_file_appender.Append<int64_t>(table_id);                                   // table_id
@@ -4596,6 +4597,7 @@ string DuckLakeMetadataManager::WriteNewDataFilesWithAppender(DuckLakeSnapshot &
 		}
 		if (supports_v2_0_metadata) {
 			AppendBigintOrNull(data_file_appender, file.sort_id);
+			AppendBigintOrNull(data_file_appender, file.write_id);
 		}
 		data_file_appender.EndRow();
 
@@ -4723,7 +4725,8 @@ string DuckLakeMetadataManager::WriteNewDataFilesSqlBatch(const vector<DuckLakeF
 			data_file_value += ", " + DuckLakeUtil::OptionalIdxOrNull(file.row_group_count);
 		}
 		if (supports_v2_0_metadata) {
-			data_file_value += ", " + DuckLakeUtil::OptionalIdxOrNull(file.sort_id);
+			data_file_value += ", " + DuckLakeUtil::OptionalIdxOrNull(file.sort_id) + ", " +
+			                   DuckLakeUtil::OptionalIdxOrNull(file.write_id);
 		}
 		data_file_values.push_back(data_file_value + ")");
 		for (auto &raw_stats : file.column_stats) {

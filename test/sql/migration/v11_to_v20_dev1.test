@@ -36,6 +36,11 @@ SELECT sort_id FROM meta.ducklake_data_file
 ----
 sort_id
 
+statement error
+SELECT write_id FROM meta.ducklake_data_file
+----
+write_id
+
 statement ok
 DELETE FROM dl.t WHERE i = 43
 
@@ -83,11 +88,11 @@ SELECT * FROM dl.t
 ----
 42
 
-# files written before the migration have an unknown sort order
-query I
-SELECT count(*) FROM meta.ducklake_data_file WHERE sort_id IS NOT NULL
+# files written before the migration have an unknown sort order and write
+query II
+SELECT count(*) FILTER (sort_id IS NOT NULL), count(*) FILTER (write_id IS NOT NULL) FROM meta.ducklake_data_file
 ----
-0
+0	0
 
 statement ok
 INSERT INTO dl.t VALUES (1), (0)
@@ -96,7 +101,7 @@ statement ok
 SET VARIABLE t_sort_id = (SELECT sort_id FROM meta.ducklake_sort_info WHERE end_snapshot IS NULL)
 
 query I
-SELECT count(*) FROM meta.ducklake_data_file WHERE sort_id = getvariable('t_sort_id')
+SELECT count(*) FROM meta.ducklake_data_file WHERE sort_id = getvariable('t_sort_id') AND write_id = data_file_id
 ----
 1
 

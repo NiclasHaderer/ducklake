@@ -69,6 +69,8 @@ struct DuckLakeCommitState {
 	//! Transaction-local partition and sort spec ids to their committed ids; both share the catalog id space
 	map<idx_t, idx_t> committed_spec_ids;
 	map<MappingIndex, MappingIndex> committed_mapping_indexes;
+	//! The transaction-local id of each write to the data_file_id of its first file
+	map<idx_t, idx_t> committed_write_ids;
 	map<TableIndex, vector<DuckLakeDeleteFile>> local_delete_files;
 	//! The columns this commit widens from FLOAT to DOUBLE
 	map<TableIndex, set<FieldIndex>> float_widened_columns;
