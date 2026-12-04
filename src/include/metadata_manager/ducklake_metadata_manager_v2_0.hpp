@@ -20,6 +20,7 @@ public:
 	}
 
 	string GetCreateTableStatements() override;
+	string GetColumnMappingTableStatement() override;
 	string GetVersionString() override;
 };
 
