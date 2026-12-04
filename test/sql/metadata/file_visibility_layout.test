@@ -37,6 +37,7 @@ mapping_id
 partial_max
 row_group_count
 sort_id
+write_id
 
 query I
 SELECT column_name FROM (SELECT DISTINCT column_index, column_name FROM duckdb_columns() WHERE database_name = 'meta' AND table_name = 'ducklake_delete_file') ORDER BY column_index
