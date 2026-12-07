@@ -3086,6 +3086,25 @@ LIMIT 1)",
 	return DuckLakeSnapshot(GetBeginSnapshotForTable(table_id), schema_version, 0, 0);
 }
 
+DuckLakeSnapshot DuckLakeMetadataManager::GetLastSnapshotOfSchemaVersion(TableIndex table_id, idx_t schema_version) {
+	auto snapshot = transaction.GetSnapshot();
+	// The next version of the table began in the snapshot that made the schema version it names, so the snapshot and
+	// the schema version before it end this one. The snapshot need not be kept, as the catalog loads at any snapshot.
+	auto result = Query(StringUtil::Format(R"(
+SELECT begin_snapshot - 1, schema_version - 1
+FROM {METADATA_CATALOG}.ducklake_schema_versions
+WHERE table_id = %d AND schema_version > %d AND begin_snapshot <= %d%s
+ORDER BY schema_version
+LIMIT 1)",
+	                                       table_id.index, schema_version, snapshot.snapshot_id,
+	                                       SchemaVersionsLineageFilter("")));
+	result->ThrowIfError("Failed to get the last snapshot of a schema version from DuckLake: ");
+	for (auto &row : *result) {
+		return DuckLakeSnapshot(row.GetValue<idx_t>(0), row.GetValue<idx_t>(1), 0, 0);
+	}
+	return snapshot;
+}
+
 string DuckLakeMetadataManager::GetNetDataFileRowCountSql(TableIndex table_id, const Identifier &inlined_deletion_table,
                                                           bool file_events, const DuckLakeBranchChain &chain,
                                                           bool require_exact, bool exclude_new_files) {
@@ -8740,15 +8759,6 @@ static unordered_map<idx_t, T> GetChangedSpecs(const vector<T> &old_specs, const
 	return new_spec_map;
 }
 
-static bool ReplacesEqualSpec(const DuckLakePartitionInfo &spec) {
-	// a bucket column changed type, so the last spec replaces the current one even with the same fields
-	return spec.replaces_equal_spec;
-}
-
-static bool ReplacesEqualSpec(const DuckLakeSortInfo &spec) {
-	return false;
-}
-
 //! Appends the specs a commit writes and returns the tables whose current spec it ends
 template <class T, class APPEND_SPEC>
 static set<TableIndex> AppendNewSpecs(const vector<T> &existing_specs, const vector<T> &new_specs,
@@ -8767,7 +8777,7 @@ static set<TableIndex> AppendNewSpecs(const vector<T> &existing_specs, const vec
 
 	auto changed_specs = GetChangedSpecs(existing_specs, new_specs);
 	for (auto &spec : new_specs) {
-		if (ReplacesEqualSpec(spec)) {
+		if (spec.replaces_equal_spec) {
 			changed_specs[spec.table_id.index] = new_specs[last_spec_index[spec.table_id.index]];
 		}
 	}
@@ -8786,7 +8796,7 @@ static void AddUnchangedSpecIds(const vector<T> &existing_specs, const vector<T>
 	unordered_set<idx_t> replaced_tables;
 	for (idx_t i = 0; i < new_specs.size(); i++) {
 		last_spec_index[new_specs[i].table_id.index] = i;
-		if (ReplacesEqualSpec(new_specs[i])) {
+		if (new_specs[i].replaces_equal_spec) {
 			replaced_tables.insert(new_specs[i].table_id.index);
 		}
 	}

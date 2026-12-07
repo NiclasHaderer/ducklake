@@ -2368,6 +2368,7 @@ void DuckLakeTransactionState::GetNewTableInfo(DuckLakeCommitState &commit_state
 		}
 		case LocalChangeType::SET_SORT_KEY: {
 			auto sort_key = DuckLakeTransaction::GetNewSortKey(commit_state, table);
+			sort_key.replaces_equal_spec = table.StartsSortSpec();
 			result.new_sort_keys.push_back(std::move(sort_key));
 			transaction_changes.altered_tables.insert(table_id);
 			break;
@@ -2459,6 +2460,11 @@ void DuckLakeTransactionState::GetNewTableInfo(DuckLakeCommitState &commit_state
 				auto partition_key = DuckLakeTransaction::GetNewPartitionKey(commit_state, table);
 				partition_key.replaces_equal_spec = true;
 				result.new_partition_keys.push_back(std::move(partition_key));
+			}
+			if (table.StartsSortSpec()) {
+				auto sort_key = DuckLakeTransaction::GetNewSortKey(commit_state, table);
+				sort_key.replaces_equal_spec = true;
+				result.new_sort_keys.push_back(std::move(sort_key));
 			}
 			for (auto &new_field : changed_fields.new_fields) {
 				auto field_index = new_field.column_info.id;

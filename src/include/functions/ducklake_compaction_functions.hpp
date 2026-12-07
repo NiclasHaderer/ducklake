@@ -114,6 +114,10 @@ public:
 	                unique_ptr<LogicalCopyToFile> &copy);
 
 private:
+	//! The table entry that files are rewritten under: the latest one, or for files kept in an older schema version
+	//! the entry at the end of that version. Its sort is the last one the files of the version can have been written
+	//! by, as a retype of a key column, which ends the version, also starts a new sort spec.
+	DuckLakeTableEntry &GetVersionTable(optional_idx schema_version);
 	optional_ptr<DuckLakeTableEntry> ResolvePartitionSpecTable(DuckLakeTableEntry &table,
 	                                                           const DuckLakeCompactionFileEntry &source_file,
 	                                                           idx_t partition_id);

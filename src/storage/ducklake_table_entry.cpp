@@ -693,6 +693,34 @@ bool DuckLakeTableEntry::BucketTypesChanged(DuckLakeTransaction &transaction, Du
 	return BucketTypeChanged(*table.partition_data, committed_entry->Cast<DuckLakeTableEntry>(), table);
 }
 
+//! Whether a key column of a stable sort spec has another type in the two tables
+static bool SortKeyRetyped(const DuckLakeSort &sort, const DuckLakeTableEntry &before,
+                           const DuckLakeTableEntry &after) {
+	if (!sort.IsStable()) {
+		return false;
+	}
+	for (auto &field : sort.fields) {
+		auto before_field = before.GetFieldId(field.key->field_id);
+		if (before_field && before_field->Type() != after.GetFieldId(field.key->field_id)->Type()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool DuckLakeTableEntry::SortKeysRetyped(DuckLakeTransaction &transaction, const DuckLakeTableEntry &table) {
+	if (!IsTransactionLocal()) {
+		return false;
+	}
+	auto committed_entry =
+	    ParentCatalog().Cast<DuckLakeCatalog>().GetEntryById(transaction, transaction.GetSnapshot(), GetTableId());
+	if (!committed_entry) {
+		return false;
+	}
+	// the committed files are sorted by the committed column types
+	return SortKeyRetyped(*table.sort_data, committed_entry->Cast<DuckLakeTableEntry>(), table);
+}
+
 unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
                                                         SetNotNullInfo &info) {
 	if (info.column_path.size() > 1) {
@@ -1159,6 +1187,13 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterColumnType(DuckLakeTransaction
 	if (next_column_id_p.IsValid()) {
 		result->next_column_id = next_column_id_p;
 	}
+	auto &sort = result->sort_data;
+	if (sort && SortKeyRetyped(*sort, *this, *result)) {
+		// a cast can order values differently, so files written before keep their rows under the old spec
+		sort->sort_id = transaction.GetLocalCatalogId();
+		sort->local_sort_id = sort->sort_id;
+		result->starts_sort_spec = true;
+	}
 	auto &partition = result->partition_data;
 	if (!partition) {
 		return std::move(result);
@@ -1442,6 +1477,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 	}
 	auto result = make_uniq<DuckLakeTableEntry>(*this, table_info, LocalChangeType::SET_SORT_KEY);
 	result->sort_data = std::move(sort_data);
+	result->starts_sort_spec = result->sort_data && SortKeysRetyped(transaction, *result);
 	return std::move(result);
 }
 

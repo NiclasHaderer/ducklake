@@ -283,6 +283,8 @@ struct DuckLakeSortInfo {
 	optional_idx id;
 	TableIndex table_id;
 	vector<DuckLakeSortFieldInfo> fields;
+	//! Replaces the current spec even if it has the same fields, as after a retype of a key column
+	bool replaces_equal_spec = false;
 	bool operator==(const DuckLakeSortInfo &new_sort) const {
 		return table_id == new_sort.table_id && fields == new_sort.fields;
 	}

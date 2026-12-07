@@ -83,6 +83,10 @@ public:
 	bool StartsPartitionSpec() const {
 		return starts_partition_spec;
 	}
+	//! Whether this entry starts a new sort spec with the same fields
+	bool StartsSortSpec() const {
+		return starts_sort_spec;
+	}
 	optional_ptr<DuckLakeSort> GetSortData() {
 		return sort_data.get();
 	}
@@ -231,6 +235,8 @@ private:
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, SetPartitionedByInfo &info);
 	//! Whether a bucket column of the new spec changed its bucket type since the last commit
 	bool BucketTypesChanged(DuckLakeTransaction &transaction, DuckLakeTableEntry &table);
+	//! Whether a key column of the stable sort spec of table was retyped since the last commit
+	bool SortKeysRetyped(DuckLakeTransaction &transaction, const DuckLakeTableEntry &table);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction, SetNotNullInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, DropNotNullInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
@@ -248,7 +254,8 @@ private:
 	                                    SetTableOptionsInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
 	                                    ResetTableOptionsInfo &info);
-	//! The entry with the new root field of a column, which starts a new partition spec when bucket hashes change
+	//! The entry with the new root field of a column, which starts a new partition spec when bucket hashes change and
+	//! a new sort spec when the column is a key of a stable sort spec
 	unique_ptr<CatalogEntry> AlterColumnType(DuckLakeTransaction &transaction, CreateTableInfo &info,
 	                                         ColumnDefinition &col, unique_ptr<DuckLakeFieldId> new_root_id,
 	                                         unique_ptr<ColumnChangeInfo> change_info,
@@ -278,6 +285,7 @@ private:
 	unique_ptr<DuckLakePartition> partition_data;
 	bool starts_partition_spec = false;
 	unique_ptr<DuckLakeSort> sort_data;
+	bool starts_sort_spec = false;
 	map<string, string> table_options;
 	// only set for REMOVED_COLUMN
 	unique_ptr<ColumnChangeInfo> changed_fields;

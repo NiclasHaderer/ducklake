@@ -601,6 +601,18 @@ DuckLakeTableEntry &DuckLakeCompactor::GetLatestTableEntry(DuckLakeCatalog &cata
 	return latest_entry->Cast<DuckLakeTableEntry>();
 }
 
+DuckLakeTableEntry &DuckLakeCompactor::GetVersionTable(optional_idx schema_version) {
+	auto snapshot = transaction.GetSnapshot();
+	if (schema_version.IsValid()) {
+		snapshot = transaction.GetMetadataManager().GetLastSnapshotOfSchemaVersion(table_id, schema_version.GetIndex());
+	}
+	auto entry = catalog.GetEntryById(transaction, snapshot, table_id);
+	if (!entry) {
+		throw InternalException("DuckLakeCompactor: failed to find table entry for given snapshot id");
+	}
+	return entry->Cast<DuckLakeTableEntry>();
+}
+
 unique_ptr<LogicalOperator> DuckLakeCompactor::PlanRewriteScan(
     ClientContext &context, Binder &binder, DuckLakeTableEntry &table, DuckLakeCopyInput &copy_input,
     bool write_snapshot_id,
@@ -649,20 +661,8 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::PlanRewriteScan(
 unique_ptr<LogicalOperator>
 DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry> source_files,
                                              bool bind_to_latest_schema) {
-	// cross-schema groups bind to the latest snapshot and others to the start of their schema version
-	optional_ptr<DuckLakeTableEntry> entry;
-	if (bind_to_latest_schema) {
-		auto latest_entry = catalog.GetEntryById(transaction, transaction.GetSnapshot(), table_id);
-		if (latest_entry) {
-			entry = &latest_entry->Cast<DuckLakeTableEntry>();
-		}
-	} else {
-		entry = catalog.GetTableAtSchemaVersion(transaction, table_id, source_files[0].schema_version);
-	}
-	if (!entry) {
-		throw InternalException("DuckLakeCompactor: failed to find table entry for given snapshot id");
-	}
-	auto &table = *entry;
+	auto &table =
+	    GetVersionTable(bind_to_latest_schema ? optional_idx() : optional_idx(source_files[0].schema_version));
 
 	auto partition_id = source_files[0].file.partition_id;
 	auto partition_values = source_files[0].file.partition_values;
@@ -758,11 +758,17 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	    },
 	    copy);
 
-	auto sort_data = latest_table.GetSortData();
+	// The files of an older schema version are sorted by the sort of that version when it is stable, and record its id.
+	// Otherwise they are sorted by the latest sort as far as their columns allow, and record no id, as they were not
+	// written under it.
+	auto version_sort = table.GetSortData();
+	bool own_sort = bind_to_latest_schema || (version_sort && version_sort->IsStable());
+	auto &sort_table = own_sort ? table : latest_table;
+	auto sort_data = sort_table.GetSortData();
 	bool sort_applied = false;
 	if (sort_data) {
 		auto unsorted_root = root.get();
-		root = DuckLakeCompactor::InsertSort(binder, root, table, latest_table, sort_data);
+		root = DuckLakeCompactor::InsertSort(binder, root, table, sort_table, sort_data);
 		// InsertSort returns root if the sort isn't in DuckDB dialect.
 		sort_applied = root.get() != unsorted_root;
 	}
@@ -793,7 +799,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	auto compaction = make_uniq<DuckLakeLogicalCompaction>(
 	    binder.GenerateTableIndex(), table, std::move(actionable_source_files), std::move(copy_input.encryption_key),
 	    partition_id, std::move(partition_values), target_row_id_start, type);
-	compaction->sort_id = sort_id;
+	compaction->sort_id = own_sort ? sort_id : optional_idx();
 	compaction->children.push_back(std::move(copy));
 	return std::move(compaction);
 }
