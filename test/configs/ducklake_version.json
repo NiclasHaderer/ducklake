@@ -76,6 +76,7 @@
         "test/sql/retry/sort_spec_commit_retry.test",
         "test/sql/retry/write_id_commit_retry.test",
         "test/sql/sorted_table/data_file_sort_id_stable.test",
+        "test/sql/sorted_table/sort_key_types.test",
         "test/sql/sorted_table/sort_spec_retype.test",
         "test/sql/sorted_table/sorted_write_files_disjoint.test",
         "test/sql/sorted_table/data_file_sort_id.test"
