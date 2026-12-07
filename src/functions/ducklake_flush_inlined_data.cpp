@@ -256,9 +256,18 @@ static string GetFlushSortOrderSQL(ClientContext &context, DuckLakeCatalog &cata
 		}
 	}
 	auto sort_order_sql = DuckLakeSort::BuildSortOrderSQL(context, bound_orders, latest_table, table);
-	if (!sort_order_sql.empty()) {
-		sort = sort_data;
+	if (sort_order_sql.empty()) {
+		return sort_order_sql;
 	}
+	for (auto &key : sort_data->GetKeys()) {
+		auto inlined_field = table.GetFieldId(key.field_id);
+		if (inlined_field && inlined_field->Type() != latest_table.GetFieldId(key.field_id)->Type()) {
+			// the rows were inlined before a retype of the key column, so they are sorted by its old type (e.g. its
+			// old bucket hash), which the current spec does not describe
+			return sort_order_sql;
+		}
+	}
+	sort = sort_data;
 	return sort_order_sql;
 }
 
