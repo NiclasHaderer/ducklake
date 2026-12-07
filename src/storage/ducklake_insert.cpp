@@ -669,16 +669,20 @@ PhysicalOperator &DuckLakeInsert::PlanCopyForInsert(ClientContext &context, Phys
 
 	copy.SetEstimatedCardinality(1);
 	copy.ResolveOperatorTypes();
-	pipeline.sort_id = PreserveSortedOrder(copy, pipeline.sort);
+	pipeline.sort_id = PreserveSortedOrder(copy, pipeline.sort, pipeline.sort_depends_on_session);
 	return planner.CreatePlan(copy, *plan);
 }
 
-optional_idx DuckLakeInsert::PreserveSortedOrder(LogicalCopyToFile &copy, optional_ptr<DuckLakeSort> sort) {
+optional_idx DuckLakeInsert::PreserveSortedOrder(LogicalCopyToFile &copy, optional_ptr<DuckLakeSort> sort,
+                                                 bool sort_depends_on_session) {
 	if (!sort || copy.partition_output || copy.per_thread_output) {
 		return optional_idx();
 	}
 	// the batch copy, or a sequential copy where the input has no batch indexes, writes the rows in order
 	copy.preserve_order = PreserveOrderType::PRESERVE_ORDER;
+	if (sort_depends_on_session) {
+		return optional_idx();
+	}
 	return sort->WrittenSortId();
 }
 
@@ -739,8 +743,9 @@ static void PlanInsertSort(ClientContext &context, PhysicalPlanGenerator &planne
 	auto &plan = pipeline.root.get();
 	auto binder = Binder::CreateBinder(context);
 	TableIndex table_index(0);
-	auto orders = DuckLakeCompactor::BindSortOrders(*binder, schema, columns, table_name, table_index,
-	                                                DuckLakeCompactor::ParseSortOrders(sort_data));
+	auto orders =
+	    DuckLakeCompactor::BindSortOrders(*binder, schema, columns, table_name, table_index,
+	                                      DuckLakeCompactor::ParseSortOrders(sort_data), pipeline.sort_depends_on_session);
 	// the sort keys are bound after the statement, which can neither register their writes nor rebind for them
 	auto &properties = binder->GetStatementProperties();
 	auto &catalog_name = schema.ParentCatalog().GetName();

@@ -1,0 +1,374 @@
+# name: test/sql/sorted_table/data_file_sort_id_session.test
+# description: a file records no sort id when the order of its rows can change without the sort spec changing
+# group: [sorted_table]
+
+require ducklake
+
+require parquet
+
+require icu
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/data_file_sort_id_session', METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+statement ok
+CREATE MACRO memory.sorted_file_count(tbl) AS (
+	SELECT count(*) FILTER (sort_id IS NOT NULL) FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id)
+	WHERE t.table_name = tbl AND f.data_file_id NOT IN (SELECT data_file_id FROM meta.ducklake_file_visibility WHERE is_delete) AND t.table_id NOT IN (SELECT table_id FROM meta.ducklake_table_visibility))
+
+# hashes, truncated timestamps without a time zone and plain columns do not depend on the session
+statement ok
+CREATE TABLE metrics(service VARCHAR, ts TIMESTAMP_NS, attrs MAP(VARCHAR, VARCHAR))
+
+statement ok
+ALTER TABLE metrics SET SORTED BY (service, date_trunc('hour', ts), hash(attrs), ts)
+
+statement ok
+INSERT INTO metrics VALUES ('b', TIMESTAMP_NS '2024-01-01 10:30:00', MAP {'k': 'v'}), ('a', TIMESTAMP_NS '2024-01-01 09:00:00', MAP {})
+
+query I
+SELECT memory.sorted_file_count('metrics')
+----
+1
+
+# the order of TIMESTAMPTZ values does not depend on the time zone, but the day of one does
+statement ok
+CREATE TABLE tz_column(ts TIMESTAMPTZ)
+
+statement ok
+ALTER TABLE tz_column SET SORTED BY (ts)
+
+statement ok
+INSERT INTO tz_column VALUES (TIMESTAMPTZ '2024-03-30 20:00:00+00'), (TIMESTAMPTZ '2024-03-30 19:00:00+00')
+
+query I
+SELECT memory.sorted_file_count('tz_column')
+----
+1
+
+statement ok
+CREATE TABLE tz_day(ts TIMESTAMPTZ, id INTEGER)
+
+statement ok
+ALTER TABLE tz_day SET SORTED BY (ts::DATE, id)
+
+statement ok
+INSERT INTO tz_day VALUES (TIMESTAMPTZ '2024-03-30 20:00:00+00', 2), (TIMESTAMPTZ '2024-03-30 19:00:00+00', 1)
+
+query I
+SELECT memory.sorted_file_count('tz_day')
+----
+0
+
+# a macro can be replaced after the files are written
+statement ok
+CREATE MACRO dl.main.double_it(x) AS x * 2
+
+statement ok
+CREATE TABLE macro_sort(i INTEGER)
+
+statement ok
+ALTER TABLE macro_sort SET SORTED BY (double_it(i))
+
+statement ok
+INSERT INTO macro_sort VALUES (3), (1), (2)
+
+query I
+SELECT memory.sorted_file_count('macro_sort')
+----
+0
+
+# a macro called by the name of its catalog is a macro too
+statement ok
+CREATE TABLE qualified_macro_sort(i INTEGER)
+
+statement ok
+ALTER TABLE qualified_macro_sort SET SORTED BY (dl.double_it(i))
+
+statement ok
+INSERT INTO qualified_macro_sort VALUES (3), (1), (2)
+
+query I
+SELECT memory.sorted_file_count('qualified_macro_sort')
+----
+0
+
+# so is a macro called with a dot, which binding resolves without the qualification
+statement ok
+CREATE TABLE dot_macro_sort(i INTEGER)
+
+statement ok
+ALTER TABLE dot_macro_sort SET SORTED BY (i.double_it())
+
+statement ok
+INSERT INTO dot_macro_sort VALUES (3), (1), (2)
+
+query I
+SELECT memory.sorted_file_count('dot_macro_sort')
+----
+0
+
+# the built-in macros of DuckDB cannot be replaced
+statement ok
+CREATE TABLE builtin_macro_sort(p VARCHAR)
+
+statement ok
+ALTER TABLE builtin_macro_sort SET SORTED BY (split_part(p, '/', 2))
+
+statement ok
+INSERT INTO builtin_macro_sort VALUES ('a/c'), ('a/b')
+
+query I
+SELECT memory.sorted_file_count('builtin_macro_sort')
+----
+1
+
+# getvariable() is folded into a constant when the sort binds
+statement ok
+SET VARIABLE descending = false
+
+statement ok
+CREATE TABLE variable_sort(i INTEGER)
+
+statement ok
+ALTER TABLE variable_sort SET SORTED BY (CASE WHEN getvariable('descending') THEN -i ELSE i END)
+
+statement ok
+INSERT INTO variable_sort VALUES (3), (1)
+
+query I
+SELECT memory.sorted_file_count('variable_sort')
+----
+0
+
+# so is one nested inside another call
+statement ok
+CREATE TABLE nested_variable_sort(i INTEGER)
+
+statement ok
+ALTER TABLE nested_variable_sort SET SORTED BY (i * getvariable('multiplier'))
+
+statement ok
+SET VARIABLE multiplier = 1
+
+statement ok
+INSERT INTO nested_variable_sort VALUES (3), (1)
+
+query I
+SELECT memory.sorted_file_count('nested_variable_sort')
+----
+0
+
+# a lambda whose parameter has the name of a column binds, and its body counts like any other part of the key
+statement ok
+CREATE TABLE lambda_sort(x INTEGER, xss INTEGER[][])
+
+statement ok
+ALTER TABLE lambda_sort SET SORTED BY (list_transform(xss, lambda x: list_sort(x)[1]))
+
+statement ok
+INSERT INTO lambda_sort VALUES (1, [[3, 1]]), (2, [[2]])
+
+query I
+SELECT memory.sorted_file_count('lambda_sort')
+----
+0
+
+# list_sort and the grade_up functions take their default order from the session
+statement ok
+CREATE TABLE grade_up_key(xs INTEGER[])
+
+statement ok
+ALTER TABLE grade_up_key SET SORTED BY (list_grade_up(xs)[1])
+
+statement ok
+INSERT INTO grade_up_key VALUES ([3, 1]), ([2])
+
+query I
+SELECT memory.sorted_file_count('grade_up_key')
+----
+0
+
+# list_sort takes its default order from the session
+statement ok
+CREATE TABLE list_sort_key(xs INTEGER[])
+
+statement ok
+ALTER TABLE list_sort_key SET SORTED BY (list_sort(xs)[1])
+
+statement ok
+INSERT INTO list_sort_key VALUES ([3, 1]), ([2])
+
+query I
+SELECT memory.sorted_file_count('list_sort_key')
+----
+0
+
+# a function that is not consistent has no stable order
+statement ok
+CREATE TABLE volatile_sort(i INTEGER)
+
+statement ok
+ALTER TABLE volatile_sort SET SORTED BY (i + random())
+
+statement ok
+INSERT INTO volatile_sort VALUES (3), (1), (2)
+
+query I
+SELECT memory.sorted_file_count('volatile_sort')
+----
+0
+
+# strings compare by the session's default collation unless their column has one of its own
+statement ok
+CREATE TABLE strings(s VARCHAR)
+
+statement ok
+ALTER TABLE strings SET SORTED BY (s)
+
+statement ok
+SET default_collation = 'nocase'
+
+statement ok
+INSERT INTO strings VALUES ('b'), ('A')
+
+query I
+SELECT memory.sorted_file_count('strings')
+----
+0
+
+# strings that are not compared do not depend on the collation
+statement ok
+CREATE TABLE truncated_hours(ts TIMESTAMP_NS)
+
+statement ok
+ALTER TABLE truncated_hours SET SORTED BY (date_trunc('hour', ts))
+
+statement ok
+INSERT INTO truncated_hours VALUES (TIMESTAMP_NS '2024-01-01 10:30:00'), (TIMESTAMP_NS '2024-01-01 09:00:00')
+
+query I
+SELECT memory.sorted_file_count('truncated_hours')
+----
+1
+
+# a comparison inside a key collates too, whatever the key returns
+statement ok
+CREATE TABLE string_case(s VARCHAR)
+
+statement ok
+ALTER TABLE string_case SET SORTED BY (CASE WHEN s = 'a' THEN 0 ELSE 1 END)
+
+statement ok
+INSERT INTO string_case VALUES ('A'), ('b')
+
+query I
+SELECT memory.sorted_file_count('string_case')
+----
+0
+
+# a string computed from another type is collated too
+statement ok
+CREATE TABLE blob_strings(b BLOB)
+
+statement ok
+ALTER TABLE blob_strings SET SORTED BY (b::VARCHAR)
+
+statement ok
+INSERT INTO blob_strings VALUES ('B'::BLOB), ('a'::BLOB)
+
+query I
+SELECT memory.sorted_file_count('blob_strings')
+----
+0
+
+# an ICU collation sorts by a BLOB key
+statement ok
+SET default_collation = 'de'
+
+statement ok
+INSERT INTO strings VALUES ('z'), ('ä')
+
+query I
+SELECT memory.sorted_file_count('strings')
+----
+0
+
+statement ok
+RESET default_collation
+
+statement ok
+INSERT INTO strings VALUES ('d'), ('C')
+
+query I
+SELECT memory.sorted_file_count('strings')
+----
+1
+
+# compaction and flush write their files the same way
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'tz_day')
+
+statement ok
+INSERT INTO tz_day VALUES (TIMESTAMPTZ '2024-03-31 20:00:00+00', 3)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'tz_day')
+
+query II
+SELECT count(*), memory.sorted_file_count('tz_day') FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id) WHERE t.table_name = 'tz_day' AND f.data_file_id NOT IN (SELECT data_file_id FROM meta.ducklake_file_visibility WHERE is_delete) AND t.table_id NOT IN (SELECT table_id FROM meta.ducklake_table_visibility)
+----
+1	0
+
+statement ok
+CALL dl.set_option('data_inlining_row_limit', 10, table_name => 'macro_sort')
+
+statement ok
+INSERT INTO macro_sort VALUES (5), (4)
+
+statement ok
+CALL ducklake_flush_inlined_data('dl', table_name => 'macro_sort')
+
+query I
+SELECT memory.sorted_file_count('macro_sort')
+----
+0
+
+statement ok
+CALL dl.set_option('data_inlining_row_limit', 10, table_name => 'metrics')
+
+statement ok
+INSERT INTO metrics VALUES ('c', TIMESTAMP_NS '2024-01-02 00:00:00', MAP {})
+
+statement ok
+CALL ducklake_flush_inlined_data('dl', table_name => 'metrics')
+
+query I
+SELECT memory.sorted_file_count('metrics')
+----
+2
+
+# a compaction of a table whose sort does not depend on the session records its sort id
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'metrics')
+
+query II
+SELECT count(*), memory.sorted_file_count('metrics') FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id) WHERE t.table_name = 'metrics' AND f.data_file_id NOT IN (SELECT data_file_id FROM meta.ducklake_file_visibility WHERE is_delete) AND t.table_id NOT IN (SELECT table_id FROM meta.ducklake_table_visibility)
+----
+1	1
+
+# so does a CTAS
+statement ok
+CREATE TABLE ctas_sorted SORTED BY (i) AS SELECT * FROM range(3) t(i)
+
+query I
+SELECT memory.sorted_file_count('ctas_sorted')
+----
+1
