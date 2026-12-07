@@ -2947,7 +2947,8 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 			// only a commit that changes a partition or sort spec compares it with the committed ones
 			existing_catalog = DuckLakeMetadataManager::BuildCatalogForSnapshot(
 			    commit_snapshot, context.query_metadata_with_snapshot, data_path, separator,
-			    context.SupportsV1_1Metadata(), context.SupportsRowVisibility(), DuckLakeBranchChain::Main());
+			    context.SupportsV1_1Metadata(), context.SupportsRowVisibility(), context.SupportsSortKeyColumns(),
+			    DuckLakeBranchChain::Main());
 		}
 		batch_queries += DuckLakeMetadataManager::WriteNewPartitionKeys(
 		    existing_catalog.partitions, result.new_partition_keys, context.SupportsRowVisibility());
@@ -2994,7 +2995,8 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		batch_queries += context.write_inlined_tables(commit_snapshot, result.new_inlined_data_tables,
 		                                              commit_state.replaced_inlined_tables);
 		batch_queries += DuckLakeMetadataManager::WriteNewSortKeys(existing_catalog.sorts, result.new_sort_keys,
-		                                                           context.SupportsRowVisibility());
+		                                                           context.SupportsRowVisibility(),
+		                                                           context.SupportsSortKeyColumns());
 		new_tables_result = result.new_tables;
 		new_inlined_data_tables_result = result.new_inlined_data_tables;
 	}

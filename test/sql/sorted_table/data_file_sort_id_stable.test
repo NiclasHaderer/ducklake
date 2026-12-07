@@ -1,0 +1,294 @@
+# name: test/sql/sorted_table/data_file_sort_id_stable.test
+# description: a file records its sort id only when every sort key is written as a partition key, which the sort computes like one, so the order does not depend on the session
+# group: [sorted_table]
+
+require ducklake
+
+require parquet
+
+require icu
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/data_file_sort_id_stable', METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+statement ok
+CREATE MACRO memory.sorted_file_count(tbl) AS (
+	SELECT count(*) FILTER (sort_id IS NOT NULL) FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id)
+	WHERE t.table_name = tbl AND f.data_file_id NOT IN (SELECT data_file_id FROM meta.ducklake_file_visibility WHERE is_delete)
+	AND NOT EXISTS (SELECT 1 FROM meta.ducklake_table_visibility e WHERE e.table_id = t.table_id AND e.row_snapshot = t.begin_snapshot))
+
+# columns and partition transforms are stable
+statement ok
+CREATE TABLE stable(service VARCHAR, ts TIMESTAMP, d DATE, id BIGINT)
+
+statement ok
+ALTER TABLE stable SET SORTED BY (service, year(ts), month(ts), day(d), hour(ts), epoch_hour(ts), bucket(4, id) DESC, ts)
+
+statement ok
+INSERT INTO stable VALUES ('b', TIMESTAMP '2024-01-01 10:30:00', DATE '2024-01-01', 1), ('a', TIMESTAMP '2024-01-01 09:00:00', DATE '2024-01-02', 2)
+
+query I
+SELECT memory.sorted_file_count('stable')
+----
+1
+
+query T
+SELECT service FROM stable ORDER BY file_row_number
+----
+a
+b
+
+# the catalog records the column and transform of every key
+query IT
+SELECT column_id IS NOT NULL, transform FROM meta.ducklake_sort_expression JOIN meta.ducklake_sort_info USING (sort_id, table_id)
+WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility) AND table_id = (SELECT max(table_id) FROM meta.ducklake_table WHERE table_name = 'stable')
+ORDER BY sort_key_index
+----
+true	identity
+true	year
+true	month
+true	day
+true	hour
+true	epoch_hour
+true	bucket(4)
+true	identity
+
+# any other expression is sorted by, as SQL, but the file records no sort id, even when only one key is an expression
+foreach key date_trunc('hour',ts) hash(service) id+1 ts::DATE service||'x' service||'x',id
+
+statement ok
+CREATE OR REPLACE TABLE expr(service VARCHAR, ts TIMESTAMP, id BIGINT)
+
+statement ok
+ALTER TABLE expr SET SORTED BY (id, ${key})
+
+statement ok
+INSERT INTO expr VALUES ('b', TIMESTAMP '2024-01-01 10:30:00', 2), ('a', TIMESTAMP '2024-01-01 09:00:00', 1)
+
+query I
+SELECT memory.sorted_file_count('expr')
+----
+0
+
+query II
+SELECT bool_or(column_id IS NULL), bool_and((column_id IS NULL) = (transform IS NULL)) FROM meta.ducklake_sort_expression JOIN meta.ducklake_sort_info USING (sort_id, table_id)
+WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility) AND table_id = (SELECT max(table_id) FROM meta.ducklake_table WHERE table_name = 'expr')
+----
+true	true
+
+query I
+SELECT id FROM expr ORDER BY file_row_number
+----
+1
+2
+
+endloop
+
+# SQL has no bucket function, so a bucket key that is not a valid partition key is rejected right away
+statement error
+ALTER TABLE expr SET SORTED BY (bucket(0, id))
+----
+Bucket count must be positive
+
+statement error
+ALTER TABLE expr SET SORTED BY (bucket(4, id + 1))
+----
+Expected bucket(bucket_count, column)
+
+# a key written as a partition key is the transform, never a function or macro of the same name
+statement ok
+CREATE MACRO dl.main.year(x) AS 0
+
+statement ok
+CREATE TABLE shadowed(ts TIMESTAMP, id INTEGER)
+
+statement ok
+ALTER TABLE shadowed SET SORTED BY (year(ts), id DESC)
+
+statement ok
+INSERT INTO shadowed VALUES (TIMESTAMP '2025-06-01 00:00:00', 2), (TIMESTAMP '2024-06-01 00:00:00', 1)
+
+query I
+SELECT id FROM shadowed ORDER BY file_row_number
+----
+1
+2
+
+query I
+SELECT memory.sorted_file_count('shadowed')
+----
+1
+
+# a qualified name calls the macro
+statement ok
+CREATE TABLE qualified(ts TIMESTAMP, id INTEGER)
+
+statement ok
+ALTER TABLE qualified SET SORTED BY (main.year(ts), id DESC)
+
+statement ok
+INSERT INTO qualified VALUES (TIMESTAMP '2025-06-01 00:00:00', 2), (TIMESTAMP '2024-06-01 00:00:00', 1)
+
+query I
+SELECT id FROM qualified ORDER BY file_row_number
+----
+2
+1
+
+query I
+SELECT memory.sorted_file_count('qualified')
+----
+0
+
+# the year of a TIMESTAMPTZ is the year of its UTC instant, whatever the session time zone: as SQL, both rows fall in
+# 2024 in New York, so the id would order them the other way round
+statement ok
+CREATE TABLE tz(ts TIMESTAMPTZ, id INTEGER)
+
+statement ok
+ALTER TABLE tz SET SORTED BY (year(ts), id)
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+INSERT INTO tz VALUES (TIMESTAMPTZ '2025-01-01 03:00:00+00', 1), (TIMESTAMPTZ '2024-12-31 12:00:00+00', 2)
+
+statement ok
+SET TimeZone = 'UTC'
+
+statement ok
+INSERT INTO tz VALUES (TIMESTAMPTZ '2025-01-01 03:00:00+00', 1), (TIMESTAMPTZ '2024-12-31 12:00:00+00', 2)
+
+query I
+SELECT DISTINCT list(id ORDER BY file_row_number) FROM tz GROUP BY filename
+----
+[2, 1]
+
+query I
+SELECT memory.sorted_file_count('tz')
+----
+2
+
+# a string column sorts in binary order, whatever the default collation of the session
+statement ok
+CREATE TABLE strings(s VARCHAR)
+
+statement ok
+ALTER TABLE strings SET SORTED BY (s)
+
+statement ok
+SET default_collation = 'nocase'
+
+statement ok
+INSERT INTO strings VALUES ('a'), ('B')
+
+query T
+SELECT s FROM strings ORDER BY file_row_number
+----
+B
+a
+
+query I
+SELECT memory.sorted_file_count('strings')
+----
+1
+
+# a flush of inlined rows sorts them the same way
+statement ok
+CREATE TABLE flushed(s VARCHAR, ts TIMESTAMPTZ, id INTEGER)
+
+statement ok
+ALTER TABLE flushed SET SORTED BY (s, year(ts), bucket(3, id), id)
+
+statement ok
+CALL dl.set_option('data_inlining_row_limit', 10, table_name => 'flushed')
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+INSERT INTO flushed VALUES ('a', TIMESTAMPTZ '2025-01-01 03:00:00+00', 1), ('a', TIMESTAMPTZ '2024-12-31 12:00:00+00', 2), ('B', TIMESTAMPTZ '2024-12-31 12:00:00+00', 3)
+
+statement ok
+CALL ducklake_flush_inlined_data('dl', table_name => 'flushed')
+
+query T
+SELECT s || id FROM flushed ORDER BY file_row_number
+----
+B3
+a2
+a1
+
+query I
+SELECT memory.sorted_file_count('flushed')
+----
+1
+
+# a rename keeps the sort spec, also across an attach, so files written before and after it share its id
+statement ok
+CREATE TABLE renamed(ts TIMESTAMP, s VARCHAR)
+
+statement ok
+ALTER TABLE renamed SET SORTED BY (year(ts), s)
+
+statement ok
+INSERT INTO renamed VALUES (TIMESTAMP '2024-01-01', 'b'), (TIMESTAMP '2024-01-01', 'a')
+
+statement ok
+ALTER TABLE renamed RENAME COLUMN s TO s2
+
+statement ok
+ALTER TABLE renamed RENAME COLUMN ts TO ts2
+
+statement ok
+INSERT INTO renamed VALUES (TIMESTAMP '2024-01-01', 'd'), (TIMESTAMP '2024-01-01', 'c')
+
+statement ok
+USE memory
+
+statement ok
+DETACH dl
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/data_file_sort_id_stable', METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+# setting the same keys by their new names changes nothing
+statement ok
+ALTER TABLE renamed SET SORTED BY (year(ts2), s2)
+
+statement ok
+INSERT INTO renamed VALUES (TIMESTAMP '2024-01-01', 'f'), (TIMESTAMP '2024-01-01', 'e')
+
+query II
+SELECT count(DISTINCT sort_id), count(*) FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id)
+WHERE t.table_name = 'renamed' AND f.sort_id IS NOT NULL
+----
+1	3
+
+query I
+SELECT count(*) FROM meta.ducklake_sort_info i JOIN meta.ducklake_table t USING (table_id) WHERE t.table_name = 'renamed'
+----
+1
+
+query I
+SELECT DISTINCT list(s2 ORDER BY file_row_number) FROM renamed GROUP BY filename ORDER BY ALL
+----
+[a, b]
+[c, d]
+[e, f]
+
+statement error
+ALTER TABLE renamed DROP COLUMN s2
+----
+the table is sorted by this column

@@ -35,12 +35,6 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
-#include "duckdb/common/type_visitor.hpp"
-#include "duckdb/main/settings.hpp"
-#include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/function/lambda_functions.hpp"
-#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 
 namespace duckdb {
 
@@ -61,129 +55,52 @@ vector<OrderByNode> DuckLakeCompactor::ParseSortOrders(const DuckLakeSort &sort_
 	return pre_bound_orders;
 }
 
-static bool ContainsTimeZoneType(const LogicalType &type) {
-	return TypeVisitor::Contains(type, [](const LogicalType &child) {
-		return child.id() == LogicalTypeId::TIMESTAMP_TZ || child.id() == LogicalTypeId::TIMESTAMP_TZ_NS ||
-		       child.id() == LogicalTypeId::TIME_TZ;
-	});
-}
-
-static bool ContainsUncollatedString(const LogicalType &type) {
-	return TypeVisitor::Contains(type, [](const LogicalType &child) {
-		return child.id() == LogicalTypeId::VARCHAR && StringType::GetCollation(child).empty();
-	});
-}
-
-static void EnumerateParsedExpression(const ParsedExpression &expr,
-                                      const std::function<void(const ParsedExpression &)> &callback) {
-	callback(expr);
-	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](const ParsedExpression &child) { EnumerateParsedExpression(child, callback); });
-}
-
-//! Calls callback for expr and every expression below it, including the bodies of lambdas, which functions hold in
-//! their bind data instead of as children
-static void EnumerateExpression(const Expression &expr, const std::function<void(const Expression &)> &callback) {
-	callback(expr);
-	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-		auto &function = expr.Cast<BoundFunctionExpression>();
-		if (function.Function().HasBindLambdaCallback()) {
-			auto lambda = function.BindInfo()->Cast<LambdaFunctionData>().GetLambdaExpression();
-			if (lambda) {
-				EnumerateExpression(*lambda, callback);
-			}
+vector<BoundOrderByNode> DuckLakeCompactor::BindSortOrders(Binder &binder, SchemaCatalogEntry &schema,
+                                                           const ColumnList &columns,
+                                                           const DuckLakeFieldData &field_data,
+                                                           const Identifier &table_name, TableIndex table_index,
+                                                           const DuckLakeSort &sort) {
+	vector<OrderByNode> sql_orders;
+	for (auto &field : sort.fields) {
+		if (IsDuckDBDialect(field.dialect) && !field.key) {
+			auto parsed_expression = Parser::GetBuiltinParser().ParseExpressionList(field.expression);
+			sql_orders.emplace_back(field.sort_direction, field.null_order, std::move(parsed_expression[0]));
 		}
 	}
-	ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) { EnumerateExpression(child, callback); });
-}
-
-//! Whether the order of the sort can change while its spec stays the same, see BindSortOrders. A key that is just a
-//! TIMESTAMPTZ column does not count: the order of such values does not depend on the time zone.
-static bool SortDependsOnSession(ClientContext &context, Binder &sort_binder, const vector<OrderByNode> &parsed_orders,
-                                 const vector<BoundOrderByNode> &orders) {
-	bool depends = false;
-	// A macro is expanded while binding, and a function that is consistent only within a query, like getvariable(),
-	// can be folded into a constant when it reads no column, so both are found by the name they are called by,
-	// resolved as binding resolves it: a name that is not found qualified is a dot-call, as in "i.f()", and found
-	// without its qualification. The built-in macros of DuckDB cannot be replaced. A function that reads a column
-	// stays in the bound key, which is checked below by the overload it bound to: its other overloads, like those of
-	// date_trunc for TIMESTAMPTZ, do not count.
-	for (auto &order : parsed_orders) {
-		EnumerateParsedExpression(*order.expression, [&](const ParsedExpression &expr) {
-			if (expr.GetExpressionClass() != ExpressionClass::FUNCTION) {
-				return;
-			}
-			auto &function = expr.Cast<FunctionExpression>();
-			auto name = function.GetQualifiedName();
-			Binder::BindSchemaOrCatalog(context, name);
-			EntryLookupInfo lookup(CatalogType::SCALAR_FUNCTION_ENTRY, sort_binder.BindTableName(name));
-			auto entry = sort_binder.GetCatalogEntry(lookup, OnEntryNotFound::RETURN_NULL);
-			if (!entry && !function.GetQualifiedName().Schema().empty()) {
-				EntryLookupInfo unqualified(CatalogType::SCALAR_FUNCTION_ENTRY, QualifiedName(function.FunctionName()));
-				entry = sort_binder.GetCatalogEntry(unqualified, OnEntryNotFound::RETURN_NULL);
-			}
-			if (!entry) {
-				return;
-			}
-			if (entry->type == CatalogType::MACRO_ENTRY) {
-				depends = depends || !entry->internal;
-			} else if (entry->type == CatalogType::SCALAR_FUNCTION_ENTRY && function.IsScalar()) {
-				auto &functions = entry->Cast<ScalarFunctionCatalogEntry>().functions;
-				for (idx_t i = 0; i < functions.Size(); i++) {
-					depends =
-					    depends || functions.GetFunctionByOffset(i)->GetStability() != FunctionStability::CONSISTENT;
-				}
-			}
-		});
+	vector<BoundOrderByNode> bound_sql_orders;
+	if (!sql_orders.empty()) {
+		DuckLakeTableEntry::ValidateSortExpressionColumns(columns, sql_orders);
+		auto sort_binder = Binder::CreateBinder(binder.context, &binder);
+		// a search path cannot name a nested schema
+		if (!schema.GetParentSchema()) {
+			// names in the sort expressions resolve in the schema of the table first, as in a view
+			sort_binder->SetSearchPath(schema.ParentCatalog(), schema.name);
+		}
+		bound_sql_orders =
+		    BindOrderByNodes(*sort_binder, table_index, table_name, StringsToIdentifiers(columns.GetColumnNames()),
+		                     columns.GetColumnTypes(), sql_orders);
 	}
-	auto collation = StringUtil::Lower(Settings::Get<DefaultCollationSetting>(context));
-	bool default_collation = !collation.empty() && collation != "binary" && collation != "c" && collation != "posix";
-	for (auto &order : orders) {
-		depends = depends || !order.expression->IsConsistent();
-		EnumerateExpression(*order.expression, [&](const Expression &expr) {
-			if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-				// these take their default order and NULL order from the session when they bind
-				auto &name = expr.Cast<BoundFunctionExpression>().Function().GetName().GetIdentifierName();
-				depends = depends || name == "list_sort" || name == "array_sort" || name == "list_reverse_sort" ||
-				          name == "array_reverse_sort" || name == "list_grade_up" || name == "array_grade_up" ||
-				          name == "grade_up";
-			}
-			// Binding has already replaced compared strings by their collation, which can be a BLOB sort key, so a key
-			// counts when it computes any string without a collation of its own. A constant argument is not compared.
-			if (default_collation && expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-				depends = depends || ContainsUncollatedString(expr.GetReturnType());
-			}
-			if (&expr != order.expression.get() || expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-				depends = depends || ContainsTimeZoneType(expr.GetReturnType());
-			}
-		});
+	vector<BoundOrderByNode> result;
+	idx_t sql_order_idx = 0;
+	for (auto &field : sort.fields) {
+		if (!IsDuckDBDialect(field.dialect)) {
+			continue;
+		}
+		if (!field.key) {
+			result.push_back(std::move(bound_sql_orders[sql_order_idx++]));
+			continue;
+		}
+		auto field_id = field_data.GetByFieldIndex(field.key->field_id);
+		if (!field_id) {
+			throw InternalException("DuckLake sort key references a column that is not in the table");
+		}
+		auto &column = columns.GetColumn(field_id->Name());
+		auto column_ref = make_uniq<BoundColumnRefExpression>(
+		    column.Name(), column.Type(), ColumnBinding(table_index, ProjectionIndex(column.Logical().index)));
+		auto key = DuckLakePartitionUtils::ApplyPartitionTransform(binder.context, std::move(column_ref), *field.key);
+		result.emplace_back(field.sort_direction, field.null_order, std::move(key));
 	}
-	return depends;
-}
-
-vector<BoundOrderByNode> DuckLakeCompactor::BindSortOrders(Binder &binder, SchemaCatalogEntry &schema,
-                                                           const ColumnList &columns, const Identifier &table_name,
-                                                           TableIndex table_index,
-                                                           const vector<OrderByNode> &pre_bound_orders,
-                                                           optional_ptr<bool> depends_on_session) {
-	DuckLakeTableEntry::ValidateSortExpressionColumns(columns, pre_bound_orders);
-	vector<OrderByNode> orders;
-	for (auto &order : pre_bound_orders) {
-		orders.emplace_back(order.type, order.null_order, order.expression->Copy());
-	}
-	auto sort_binder = Binder::CreateBinder(binder.context, &binder);
-	// a search path cannot name a nested schema
-	if (!schema.GetParentSchema()) {
-		// names in the sort expressions resolve in the schema of the table first, as in a view
-		sort_binder->SetSearchPath(schema.ParentCatalog(), schema.name);
-	}
-	auto bound_orders =
-	    BindOrderByNodes(*sort_binder, table_index, table_name, StringsToIdentifiers(columns.GetColumnNames()),
-	                     columns.GetColumnTypes(), orders);
-	if (depends_on_session) {
-		*depends_on_session = SortDependsOnSession(binder.context, *sort_binder, pre_bound_orders, bound_orders);
-	}
-	return bound_orders;
+	return result;
 }
 
 PhysicalOperator &DuckLakeLogicalCompaction::CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) {
@@ -613,15 +530,13 @@ static bool MapSortToSchemaVersion(ClientContext &context, unique_ptr<Expression
 unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique_ptr<LogicalOperator> &plan,
                                                           DuckLakeTableEntry &table,
                                                           const DuckLakeTableEntry &latest_table,
-                                                          optional_ptr<DuckLakeSort> sort_data,
-                                                          optional_ptr<bool> depends_on_session) {
+                                                          optional_ptr<DuckLakeSort> sort_data) {
 	auto bindings = plan->GetColumnBindings();
 	D_ASSERT(!bindings.empty());
 	auto scan_index = bindings[0].table_index;
-	auto sort_orders = ParseSortOrders(*sort_data);
 	// the sort refers to the latest table, an invalid one reports the same error as an insert
-	auto orders = BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(), latest_table.name, scan_index,
-	                             sort_orders, depends_on_session);
+	auto orders = BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(), latest_table.GetFieldData(),
+	                             latest_table.name, scan_index, *sort_data);
 	if (orders.empty()) {
 		// Then the sorts were not in the DuckDB dialect and we return the original plan
 		return std::move(plan);
@@ -845,10 +760,9 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 
 	auto sort_data = latest_table.GetSortData();
 	bool sort_applied = false;
-	bool sort_depends_on_session = false;
 	if (sort_data) {
 		auto unsorted_root = root.get();
-		root = DuckLakeCompactor::InsertSort(binder, root, table, latest_table, sort_data, sort_depends_on_session);
+		root = DuckLakeCompactor::InsertSort(binder, root, table, latest_table, sort_data);
 		// InsertSort returns root if the sort isn't in DuckDB dialect.
 		sort_applied = root.get() != unsorted_root;
 	}
@@ -867,8 +781,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	}
 	copy->per_thread_output = false;
 	// a sorted rewrite keeps its order across the files it rotates
-	auto sort_id =
-	    DuckLakeInsert::PreserveSortedOrder(*copy, sort_applied ? sort_data.get() : nullptr, sort_depends_on_session);
+	auto sort_id = DuckLakeInsert::PreserveSortedOrder(*copy, sort_applied ? sort_data.get() : nullptr);
 	copy->children.push_back(std::move(root));
 
 	optional_idx target_row_id_start;

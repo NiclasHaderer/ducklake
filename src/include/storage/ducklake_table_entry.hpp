@@ -201,15 +201,25 @@ public:
 	                                             optional_ptr<const DuckLakePartition> partition_data,
 	                                             const Identifier &table_name);
 
+	//! The transform and column name of a partition key expression; throws when the expression is not one
+	static Identifier ParsePartitionKey(ParsedExpression &expr, DuckLakeTransform &transform);
+	//! The partition key a sort expression is written as, or none for any other expression. A sort evaluates such a
+	//! key as the partition key, not as SQL, see DuckLakeSortField::key. find_column gives the field id and type of a
+	//! column of the table by name.
+	static optional<DuckLakePartitionField>
+	GetSortKey(optional_ptr<ClientContext> context, ParsedExpression &expr,
+	           const std::function<optional<pair<FieldIndex, LogicalType>>(const Identifier &)> &find_column);
 	//! Build a DuckLakePartition from raw partition expressions (allocates a transaction-local id).
 	static unique_ptr<DuckLakePartition> BuildPartitionData(ClientContext &context, DuckLakeTransaction &transaction,
 	                                                        const ColumnList &columns, DuckLakeFieldData &field_data,
 	                                                        const vector<unique_ptr<ParsedExpression>> &partition_keys);
 	//! Build a DuckLakeSort from a vector of OrderByNode (allocates a transaction-local id).
-	static unique_ptr<DuckLakeSort> BuildSortData(DuckLakeTransaction &transaction, const ColumnList &columns,
+	static unique_ptr<DuckLakeSort> BuildSortData(ClientContext &context, DuckLakeTransaction &transaction,
+	                                              const ColumnList &columns, DuckLakeFieldData &field_data,
 	                                              const vector<OrderByNode> &orders);
 	//! Build a DuckLakeSort from bare SORTED BY expressions (wraps each ASC/ORDER_DEFAULT).
-	static unique_ptr<DuckLakeSort> BuildSortData(DuckLakeTransaction &transaction, const ColumnList &columns,
+	static unique_ptr<DuckLakeSort> BuildSortData(ClientContext &context, DuckLakeTransaction &transaction,
+	                                              const ColumnList &columns, DuckLakeFieldData &field_data,
 	                                              const vector<unique_ptr<ParsedExpression>> &sort_keys);
 
 private:
@@ -237,7 +247,7 @@ private:
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
 	                                    RenameFieldInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction, SetDefaultInfo &info);
-	unique_ptr<CatalogEntry> AlterTable(DuckLakeTransaction &transaction, SetSortedByInfo &info);
+	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction, SetSortedByInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
 	                                    SetTableOptionsInfo &info);
 	unique_ptr<CatalogEntry> AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
