@@ -1,0 +1,189 @@
+# name: test/sql/sorted_table/sort_spec_retype.test
+# description: a retype that changes the buckets of a sort key starts a new sort spec, as it does for a partition spec, so files sorted before and after it do not share a sort id
+# group: [sorted_table]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/sort_spec_retype', METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+statement ok
+CREATE MACRO memory.sort_ids(tbl) AS (
+	SELECT [count(DISTINCT f.sort_id), count(*) FILTER (f.sort_id IS NULL), (
+		SELECT count(*) FROM meta.ducklake_sort_info i WHERE i.table_id = any_value(t.table_id))]
+	FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id)
+	WHERE t.table_name = tbl
+		AND NOT EXISTS (SELECT 1 FROM meta.ducklake_table_visibility e WHERE e.table_id = t.table_id AND e.row_snapshot = t.begin_snapshot))
+
+# BIGINT and HUGEINT hash differently, so the bucket of a value changes
+statement ok
+CREATE TABLE hashed(i BIGINT)
+
+statement ok
+ALTER TABLE hashed SET SORTED BY (bucket(8, i))
+
+statement ok
+INSERT INTO hashed SELECT range FROM range(10)
+
+statement ok
+ALTER TABLE hashed ALTER i TYPE HUGEINT
+
+statement ok
+INSERT INTO hashed SELECT range FROM range(10)
+
+# two files with two sort ids and two specs
+query I
+SELECT memory.sort_ids('hashed')
+----
+[2, 0, 2]
+
+# INTEGER and BIGINT hash the same, and the order of the values does not change
+statement ok
+CREATE TABLE widened(i INTEGER, d DATE)
+
+statement ok
+ALTER TABLE widened SET SORTED BY (bucket(8, i), day(d), i)
+
+statement ok
+INSERT INTO widened VALUES (1, DATE '2024-01-02'), (2, DATE '2024-01-01')
+
+statement ok
+ALTER TABLE widened ALTER i TYPE BIGINT
+
+statement ok
+ALTER TABLE widened ALTER d TYPE TIMESTAMP
+
+statement ok
+INSERT INTO widened VALUES (3, TIMESTAMP '2024-01-02'), (4, TIMESTAMP '2024-01-01')
+
+query I
+SELECT memory.sort_ids('widened')
+----
+[1, 0, 1]
+
+# adding, dropping and renaming a field changes the text that a STRUCT hashes, so each starts a spec
+statement ok
+CREATE TABLE st(c STRUCT(x INTEGER, y INTEGER))
+
+statement ok
+ALTER TABLE st SET SORTED BY (bucket(16, c))
+
+statement ok
+INSERT INTO st VALUES ({'x': 5, 'y': 6})
+
+statement ok
+ALTER TABLE st ADD COLUMN c.z INTEGER
+
+statement ok
+INSERT INTO st VALUES ({'x': 7, 'y': 8, 'z': 9})
+
+statement ok
+ALTER TABLE st DROP COLUMN c.y
+
+statement ok
+INSERT INTO st VALUES ({'x': 7, 'z': 9})
+
+statement ok
+ALTER TABLE st RENAME c.x TO w
+
+statement ok
+INSERT INTO st VALUES ({'w': 1, 'z': 2})
+
+query I
+SELECT memory.sort_ids('st')
+----
+[4, 0, 4]
+
+# a retype and a rename in one transaction keep the new spec of the retype
+statement ok
+CREATE TABLE retype_rename(i BIGINT)
+
+statement ok
+ALTER TABLE retype_rename SET SORTED BY (bucket(8, i))
+
+statement ok
+INSERT INTO retype_rename SELECT range FROM range(10)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE retype_rename ALTER i TYPE HUGEINT
+
+statement ok
+ALTER TABLE retype_rename RENAME COLUMN i TO j
+
+statement ok
+INSERT INTO retype_rename SELECT range FROM range(10)
+
+statement ok
+COMMIT
+
+query I
+SELECT memory.sort_ids('retype_rename')
+----
+[2, 0, 3]
+
+# a sort key that is not a partition key does not restrict the retype and starts no spec
+statement ok
+CREATE TABLE expression_key(i BIGINT)
+
+statement ok
+ALTER TABLE expression_key SET SORTED BY (i + 1)
+
+statement ok
+INSERT INTO expression_key VALUES (2), (1)
+
+statement ok
+ALTER TABLE expression_key ALTER i TYPE HUGEINT
+
+statement ok
+INSERT INTO expression_key VALUES (4), (3)
+
+query I
+SELECT memory.sort_ids('expression_key')
+----
+[0, 2, 1]
+
+# a spec set after a retype in the same transaction starts a new spec as well, even with the committed keys
+statement ok
+CREATE TABLE reset_in_transaction(i BIGINT)
+
+statement ok
+ALTER TABLE reset_in_transaction SET SORTED BY (bucket(8, i))
+
+statement ok
+INSERT INTO reset_in_transaction SELECT range FROM range(10)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE reset_in_transaction ALTER i TYPE HUGEINT
+
+statement ok
+ALTER TABLE reset_in_transaction RESET SORTED BY
+
+statement ok
+ALTER TABLE reset_in_transaction SET SORTED BY (bucket(8, i))
+
+statement ok
+INSERT INTO reset_in_transaction SELECT range FROM range(10)
+
+statement ok
+COMMIT
+
+# the spec the retype started is recorded as well, ended in the snapshot that starts it, as a partition spec would be
+query I
+SELECT memory.sort_ids('reset_in_transaction')
+----
+[2, 0, 3]

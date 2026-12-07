@@ -658,14 +658,14 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 
 	auto result = make_uniq<DuckLakeTableEntry>(*this, table_info, LocalChangeType::SET_PARTITION_KEY);
 	result->partition_data = std::move(partition_data);
-	result->starts_partition_spec = BucketTypesChanged(transaction, *result);
+	result->starts_partition_spec = BucketTypesChanged(transaction, result->partition_data->fields, *result);
 	return std::move(result);
 }
 
-//! Whether a bucket column of the spec hashes its values differently in the two tables
-static bool BucketTypeChanged(const DuckLakePartition &partition, const DuckLakeTableEntry &before,
+//! Whether a bucket key hashes its values differently in the two tables
+static bool BucketTypeChanged(const vector<DuckLakePartitionField> &keys, const DuckLakeTableEntry &before,
                               const DuckLakeTableEntry &after) {
-	for (auto &field : partition.fields) {
+	for (auto &field : keys) {
 		if (field.transform.type != DuckLakeTransformType::BUCKET) {
 			continue;
 		}
@@ -678,7 +678,9 @@ static bool BucketTypeChanged(const DuckLakePartition &partition, const DuckLake
 	return false;
 }
 
-bool DuckLakeTableEntry::BucketTypesChanged(DuckLakeTransaction &transaction, DuckLakeTableEntry &table) {
+bool DuckLakeTableEntry::BucketTypesChanged(DuckLakeTransaction &transaction,
+                                            const vector<DuckLakePartitionField> &keys,
+                                            const DuckLakeTableEntry &table) {
 	if (!IsTransactionLocal()) {
 		return false;
 	}
@@ -688,7 +690,7 @@ bool DuckLakeTableEntry::BucketTypesChanged(DuckLakeTransaction &transaction, Du
 		return false;
 	}
 	// the committed files keep the buckets of the committed column types
-	return BucketTypeChanged(*table.partition_data, committed_entry->Cast<DuckLakeTableEntry>(), table);
+	return BucketTypeChanged(keys, committed_entry->Cast<DuckLakeTableEntry>(), table);
 }
 
 unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
@@ -1160,19 +1162,28 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterColumnType(ClientContext &cont
 	if (next_column_id_p.IsValid()) {
 		result->next_column_id = next_column_id_p;
 	}
-	auto &partition = result->partition_data;
-	if (!partition) {
-		return std::move(result);
-	}
-	for (auto &field : partition->fields) {
-		auto &new_field = *result->GetFieldId(field.field_id);
-		DuckLakePartitionUtils::VerifyTransformSupportsType(context, field, new_field.Name(), new_field.Type());
-	}
-	if (BucketTypeChanged(*partition, *this, *result)) {
+	// Returns whether the retype starts a new spec with the same keys
+	auto retype_keys = [&](const vector<DuckLakePartitionField> &keys, idx_t &spec_id, optional_idx &local_spec_id) {
+		for (auto &field : keys) {
+			auto &new_field = *result->GetFieldId(field.field_id);
+			DuckLakePartitionUtils::VerifyTransformSupportsType(context, field, new_field.Name(), new_field.Type());
+		}
+		if (!BucketTypeChanged(keys, *this, *result)) {
+			return false;
+		}
 		// files written before the change keep the buckets of the old type under the old spec
-		partition->partition_id = transaction.GetLocalCatalogId();
-		partition->local_partition_id = partition->partition_id;
-		result->starts_partition_spec = true;
+		spec_id = transaction.GetLocalCatalogId();
+		local_spec_id = spec_id;
+		return true;
+	};
+	auto &partition = result->partition_data;
+	if (partition) {
+		result->starts_partition_spec =
+		    retype_keys(partition->fields, partition->partition_id, partition->local_partition_id);
+	}
+	auto &sort = result->sort_data;
+	if (sort) {
+		result->starts_sort_spec = retype_keys(sort->GetKeys(), sort->sort_id, sort->local_sort_id);
 	}
 	return std::move(result);
 }
@@ -1442,6 +1453,9 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 	}
 	auto result = make_uniq<DuckLakeTableEntry>(*this, table_info, LocalChangeType::SET_SORT_KEY);
 	result->sort_data = std::move(sort_data);
+	if (result->sort_data) {
+		result->starts_sort_spec = BucketTypesChanged(transaction, result->sort_data->GetKeys(), *result);
+	}
 	return std::move(result);
 }
 

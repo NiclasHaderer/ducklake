@@ -20,6 +20,16 @@ bool DuckLakeSort::IsStable() const {
 	return true;
 }
 
+vector<DuckLakePartitionField> DuckLakeSort::GetKeys() const {
+	vector<DuckLakePartitionField> keys;
+	for (auto &field : fields) {
+		if (field.key) {
+			keys.push_back(*field.key);
+		}
+	}
+	return keys;
+}
+
 optional_idx DuckLakeSort::WrittenSortId() const {
 	if (!IsStable()) {
 		return optional_idx();
