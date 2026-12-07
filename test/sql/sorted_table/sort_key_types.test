@@ -1,0 +1,154 @@
+# name: test/sql/sorted_table/sort_key_types.test
+# description: a column is a sort key only when its stored values sort like ORDER BY on it and keep doing so across schema changes of the column; other columns are sorted by as SQL and their files record no sort id
+# group: [sorted_table]
+
+require ducklake
+
+require parquet
+
+require icu
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/sort_key_types', METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+statement ok
+CREATE MACRO memory.sorted_file_count(tbl) AS (
+	SELECT count(*) FILTER (sort_id IS NOT NULL) FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id)
+	WHERE t.table_name = tbl AND f.data_file_id NOT IN (SELECT data_file_id FROM meta.ducklake_file_visibility WHERE is_delete)
+		AND NOT EXISTS (SELECT 1 FROM meta.ducklake_table_visibility e WHERE e.table_id = t.table_id AND e.row_snapshot = t.begin_snapshot))
+
+statement ok
+CREATE MACRO memory.current_sort_keys(tbl) AS TABLE
+	SELECT column_id, transform FROM meta.ducklake_sort_expression JOIN meta.ducklake_sort_info USING (sort_id, table_id)
+	WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility) AND table_id = (SELECT max(table_id) FROM meta.ducklake_table WHERE table_name = tbl)
+
+# the raw value of each column orders the rows differently from ORDER BY on it
+statement ok
+CREATE TABLE memory.excluded_src AS SELECT * FROM (VALUES
+ (1, TIMETZ '23:00:00-05',INTERVAL '1 month', 2::VARIANT, {'t': INTERVAL '1 month'}, [TIMETZ '23:00:00-05'], MAP {'k': INTERVAL '1 month'}),
+ (2, TIMETZ '01:00:00+14',INTERVAL '31 days', 1.5::DOUBLE::VARIANT, {'t': INTERVAL '31 days'}, [TIMETZ '01:00:00+14'], MAP {'k': INTERVAL '31 days'}),
+ (3, TIMETZ '00:00:00+00',INTERVAL '1 day', 'a'::VARIANT, {'t': INTERVAL '1 day'}, [TIMETZ '00:00:00+00'], MAP {'k': INTERVAL '1 day'}),
+ (4, TIMETZ '12:00:00+00',INTERVAL '23 hours', 1::BIGINT::VARIANT, {'t': INTERVAL '23 hours'}, [TIMETZ '12:00:00+00'], MAP {'k': INTERVAL '23 hours'}),
+ (5, TIMETZ '12:00:00+01',INTERVAL '25 hours', 10::INTEGER::VARIANT, {'t': INTERVAL '25 hours'}, [TIMETZ '12:00:00+01'], MAP {'k': INTERVAL '25 hours'})
+) v(id, ttz, iv, var, st, l, m)
+
+foreach col ttz iv var st l m
+
+statement ok
+CREATE TABLE excluded_${col} AS SELECT * FROM memory.excluded_src LIMIT 0
+
+statement ok
+ALTER TABLE excluded_${col} SET SORTED BY (${col}, id)
+
+statement ok
+INSERT INTO excluded_${col} SELECT * FROM memory.excluded_src
+
+query I
+SELECT memory.sorted_file_count('excluded_${col}')
+----
+0
+
+query IT
+SELECT column_id IS NULL, transform FROM memory.current_sort_keys('excluded_${col}') ORDER BY column_id NULLS FIRST
+----
+true	NULL
+false	identity
+
+query I
+SELECT list(id ORDER BY file_row_number) = (SELECT list(id ORDER BY ${col}, id) FROM memory.excluded_src) FROM excluded_${col}
+----
+true
+
+endloop
+
+# a column of any other type is a key
+statement ok
+CREATE TABLE memory.stable_src AS SELECT * FROM (VALUES
+ (1, 3::TINYINT, 3::SMALLINT, 3, 3::BIGINT, 3::HUGEINT, 3::UTINYINT, 3::UBIGINT, 3.5::DECIMAL(9, 2), 3.5::DECIMAL(38, 10), 3.5::FLOAT, 3.5::DOUBLE, 'B', 'b'::BLOB, '00000000-0000-0000-0000-000000000003'::UUID, DATE '2024-01-03', TIMESTAMP '2024-01-03 00:00:00', TIMESTAMPTZ '2024-01-03 00:00:00+00', true),
+ (2, 1::TINYINT, 1::SMALLINT, 1, 1::BIGINT, 1::HUGEINT, 1::UTINYINT, 1::UBIGINT, 1.5::DECIMAL(9, 2), 1.5::DECIMAL(38, 10), 1.5::FLOAT, 1.5::DOUBLE, 'a', 'a'::BLOB, '00000000-0000-0000-0000-000000000001'::UUID, DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00', TIMESTAMPTZ '2024-01-01 00:00:00+00', false),
+ (3, 2::TINYINT, 2::SMALLINT, 2, 2::BIGINT, 2::HUGEINT, 2::UTINYINT, 2::UBIGINT, 2.5::DECIMAL(9, 2), 2.5::DECIMAL(38, 10), 2.5::FLOAT, 2.5::DOUBLE, 'b', 'ab'::BLOB, '00000000-0000-0000-0000-000000000002'::UUID, DATE '2024-01-02', TIMESTAMP '2024-01-02 00:00:00', TIMESTAMPTZ '2024-01-02 00:00:00+00', true)
+) v(id, ti, si, i, bi, hi, uti, ubi, dec, wide_dec, f, d, s, bl, u, dt, ts, tstz, bo)
+
+foreach col ti si i bi hi uti ubi dec wide_dec f d s bl u dt ts tstz bo
+
+statement ok
+CREATE TABLE stable_${col} AS SELECT * FROM memory.stable_src LIMIT 0
+
+statement ok
+ALTER TABLE stable_${col} SET SORTED BY (${col}, id)
+
+statement ok
+INSERT INTO stable_${col} SELECT * FROM memory.stable_src
+
+query I
+SELECT memory.sorted_file_count('stable_${col}')
+----
+1
+
+query I
+SELECT count(*) FROM memory.current_sort_keys('stable_${col}') WHERE column_id IS NULL OR transform <> 'identity'
+----
+0
+
+query I
+SELECT list(id ORDER BY file_row_number) = (SELECT list(id ORDER BY ${col}, id) FROM memory.stable_src) FROM stable_${col}
+----
+true
+
+endloop
+
+# dropping a field changes the order of a struct, so a struct column is never a key, before or after
+statement ok
+CREATE TABLE st(c STRUCT(x INTEGER, y INTEGER), id INTEGER)
+
+statement ok
+ALTER TABLE st SET SORTED BY (c)
+
+statement ok
+INSERT INTO st VALUES ({'x': 1, 'y': 9}, 1), ({'x': 2, 'y': 1}, 2), ({'x': 3, 'y': 5}, 3)
+
+query I
+SELECT memory.sorted_file_count('st')
+----
+0
+
+statement ok
+ALTER TABLE st DROP COLUMN c.x
+
+statement ok
+INSERT INTO st VALUES ({'y': 7}, 4), ({'y': 2}, 5)
+
+query I
+SELECT memory.sorted_file_count('st')
+----
+0
+
+query I
+SELECT id FROM st WHERE id > 3 ORDER BY file_row_number
+----
+5
+4
+
+# the bucket of a struct does not depend on its order, so it is a key
+statement ok
+ALTER TABLE st SET SORTED BY (bucket(4, c))
+
+statement ok
+INSERT INTO st VALUES ({'y': 3}, 6)
+
+query I
+SELECT memory.sorted_file_count('st')
+----
+1
+
+query T
+SELECT transform FROM memory.current_sort_keys('st')
+----
+bucket(4)

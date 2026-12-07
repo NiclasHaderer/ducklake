@@ -1336,6 +1336,16 @@ static bool RejectsPartitionKey(std::exception &ex) {
 	return error.Type() == ExceptionType::INVALID_INPUT || error.Type() == ExceptionType::NOT_IMPLEMENTED;
 }
 
+//! Whether a column of the type can be a sort key by itself. A key sorts by the stored value, while ORDER BY wraps
+//! TIMETZ and INTERVAL (and VARIANT, which is nested) in a comparison function (CollationBinding), so files sorted by
+//! the key would not be in the SQL order of the column. That binding cannot be asked instead, because for VARCHAR it
+//! applies the session default_collation, which keys ignore on purpose. Nested types are excluded even without such a
+//! child: dropping or adding a struct field keeps the field id but changes the order, so files written before would
+//! wrongly share the spec. A bucket key on these types stays a key, because its hash does not depend on the order.
+static bool IsColumnKeyType(const LogicalType &type) {
+	return !type.IsNested() && type.id() != LogicalTypeId::TIME_TZ && type.id() != LogicalTypeId::INTERVAL;
+}
+
 optional<DuckLakePartitionField> DuckLakeTableEntry::GetSortKey(
     optional_ptr<ClientContext> context, ParsedExpression &expr,
     const std::function<optional<pair<FieldIndex, LogicalType>>(const Identifier &)> &find_column) {
@@ -1357,7 +1367,8 @@ optional<DuckLakePartitionField> DuckLakeTableEntry::GetSortKey(
 		throw;
 	}
 	auto column = find_column(column_name);
-	if (!column || column->second.id() == LogicalTypeId::SQLNULL) {
+	if (!column || column->second.id() == LogicalTypeId::SQLNULL ||
+	    (key.transform.type == DuckLakeTransformType::IDENTITY && !IsColumnKeyType(column->second))) {
 		return nullopt;
 	}
 	key.field_id = column->first;
