@@ -1017,6 +1017,8 @@ Connection &DuckLakeTransaction::GetConnection() {
 		Settings::Set<CatalogErrorMaxSchemasSetting>(*connection->context, SetScope::SESSION, Value::UBIGINT(0));
 		// metadata queries rely on ascending ORDER BY, which a global SET default_order would change
 		Settings::Set<DefaultOrderSetting>(*connection->context, SetScope::SESSION, Value("ASC"));
+		// a flush sorts the inlined rows by a sort key here, which a global SET default_collation would reorder
+		Settings::Set<DefaultCollationSetting>(*connection->context, SetScope::SESSION, Value(""));
 		// commit retries read the errors of metadata queries, which a global SET errors_as_json would turn into JSON
 		Settings::Set<ErrorsAsJSONSetting>(*connection->context, SetScope::SESSION, Value::BOOLEAN(false));
 		BeginMetadataTransaction();

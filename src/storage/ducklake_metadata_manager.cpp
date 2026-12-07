@@ -932,9 +932,7 @@ string DuckLakeMetadataManager::GetCreateTableStatements() {
 	    "CREATE TABLE {METADATA_CATALOG}.ducklake_macro_parameters(macro_id BIGINT, impl_id BIGINT,column_id BIGINT, "
 	    "parameter_name VARCHAR, parameter_type VARCHAR, default_value VARCHAR, default_value_type VARCHAR);");
 	statements.push_back(GetSortInfoTableStatement());
-	statements.push_back(
-	    "CREATE TABLE {METADATA_CATALOG}.ducklake_sort_expression(sort_id BIGINT, table_id BIGINT, sort_key_index "
-	    "BIGINT, expression VARCHAR, dialect VARCHAR, sort_direction VARCHAR, null_order VARCHAR);");
+	statements.push_back(GetSortExpressionTableStatement());
 	auto &catalog = transaction.GetCatalog();
 	if (catalog.SupportsV1_1Metadata()) {
 		statements.push_back(GetViewColumnTagTableStatement());
@@ -954,6 +952,14 @@ string DuckLakeMetadataManager::GetCreateTableStatements() {
 		statements.push_back(GetInlinedVisibilityTableStatement(RowVisibilityTableName("inlined_data")));
 	}
 	return "\n" + StringUtil::Join(statements, "\n") + "\n";
+}
+
+string DuckLakeMetadataManager::GetSortExpressionTableStatement() {
+	// the key columns come last, like the columns a migrated catalog adds
+	return "CREATE TABLE {METADATA_CATALOG}.ducklake_sort_expression(sort_id BIGINT, table_id BIGINT, sort_key_index "
+	       "BIGINT, expression VARCHAR, dialect VARCHAR, sort_direction VARCHAR, null_order VARCHAR" +
+	       string(transaction.GetCatalog().SupportsSortKeyColumns() ? ", column_id BIGINT, transform VARCHAR" : "") +
+	       ");";
 }
 
 string DuckLakeMetadataManager::GetVersionString() {
@@ -1678,6 +1684,7 @@ void DuckLakeMetadataManager::MigrateV11(bool from_dev1) {
 	migrate_query += V2_0ColumnIdCounterSql(layout.column_id_counter);
 	migrate_query += "UPDATE {METADATA_CATALOG}.ducklake_metadata SET value = '2.0-dev1' WHERE key = 'version';\n";
 	ExecuteMigration(migrate_query, false, from_version, "2.0-dev1");
+	MigrateStableSortKeys(layout.sort_key_columns, from_version);
 }
 
 string DuckLakeMetadataManager::VisibilityEventBackfillSql(const string &visibility_table, const string &file_table,
@@ -2395,6 +2402,7 @@ DuckLakeMetadataManager::V2_0Layout DuckLakeMetadataManager::ProbeV2_0Layout() {
 	layout.id_counter = ProbeV2_0IdCounter();
 	layout.column_id_counter = ProbeV2_0ColumnIdCounter();
 	layout.added_columns = ProbeV2_0AddedColumns();
+	layout.sort_key_columns = ProbeV2_0SortKeyColumns();
 	return layout;
 }
 
@@ -2417,6 +2425,7 @@ string DuckLakeMetadataManager::MissingV2_0Step() {
 	for (auto &column : V2_0AddedColumnList()) {
 		complete_layout.emplace_back(column.table, column.column);
 	}
+	complete_layout.emplace_back("ducklake_sort_expression", "column_id");
 	if (!Query(ColumnProbeSql(complete_layout))->HasError()) {
 		return string();
 	}
@@ -2452,6 +2461,9 @@ string DuckLakeMetadataManager::MissingV2_0Step() {
 	if (!layout.added_columns.missing.empty()) {
 		auto &column = layout.added_columns.missing[0];
 		return StringUtil::Format("the column %s of %s", column.column, column.table);
+	}
+	if (!layout.sort_key_columns.has_column_id) {
+		return "the column column_id of ducklake_sort_expression";
 	}
 	return string();
 }
@@ -2550,6 +2562,98 @@ bool DuckLakeMetadataManager::HasMetadataColumn(const string &table, const strin
 		}
 	}
 	return false;
+}
+
+//! The name the column id of the sort keys is filled under until the step renames it into place
+static constexpr const char *PENDING_SORT_KEY_COLUMN = "column_id_pending";
+
+DuckLakeMetadataManager::V2_0SortKeyColumns DuckLakeMetadataManager::ProbeV2_0SortKeyColumns() {
+	V2_0SortKeyColumns columns;
+	columns.has_column_id = HasMetadataColumn("ducklake_sort_expression", "column_id");
+	columns.has_transform = HasMetadataColumn("ducklake_sort_expression", "transform");
+	columns.has_pending_column_id = HasMetadataColumn("ducklake_sort_expression", PENDING_SORT_KEY_COLUMN);
+	return columns;
+}
+
+void DuckLakeMetadataManager::MigrateStableSortKeys(const V2_0SortKeyColumns &columns, const string &from_version) {
+	if (columns.has_column_id) {
+		return;
+	}
+	// Only the current specs of main: no data file references an older one, since files record their sort spec from
+	// 2.0 on. Their expressions name the columns as they are now, as a rename writes a new spec. The specs of other
+	// branches keep evaluating their keys as SQL, and their files record no sort id until the sort is set again.
+	auto result = Query(StringUtil::Format(R"(
+SELECT expr.sort_id, expr.sort_key_index, expr.expression, col.column_id, col.column_name, col.column_type
+FROM {METADATA_CATALOG}.ducklake_sort_info info
+JOIN {METADATA_CATALOG}.ducklake_sort_expression expr USING (sort_id)
+LEFT JOIN {METADATA_CATALOG}.ducklake_column col
+	ON col.table_id = info.table_id AND col.parent_column IS NULL AND %s
+WHERE %s AND expr.dialect = 'duckdb'
+ORDER BY expr.sort_id, expr.sort_key_index)",
+	                                       RowVisibility("col", RowKind("column"), string()),
+	                                       RowVisibility("info", RowKind("sort"), string())));
+	result->ThrowIfError("Failed to read the sort expressions while migrating to v2.0: ");
+	struct SortExpression {
+		idx_t sort_id;
+		idx_t sort_key_index;
+		string expression;
+		vector<std::tuple<FieldIndex, Identifier, LogicalType>> columns;
+	};
+	vector<SortExpression> expressions;
+	for (auto &row : *result) {
+		auto sort_id = row.GetValue<idx_t>(0);
+		auto sort_key_index = row.GetValue<idx_t>(1);
+		if (expressions.empty() || expressions.back().sort_id != sort_id ||
+		    expressions.back().sort_key_index != sort_key_index) {
+			SortExpression sort_expression;
+			sort_expression.sort_id = sort_id;
+			sort_expression.sort_key_index = sort_key_index;
+			sort_expression.expression = row.GetValue<string>(2);
+			expressions.push_back(std::move(sort_expression));
+		}
+		if (!row.IsNull(3)) {
+			expressions.back().columns.emplace_back(FieldIndex(row.GetValue<idx_t>(3)), row.GetValue<Identifier>(4),
+			                                        DuckLakeTypes::FromString(row.GetValue<string>(5)));
+		}
+	}
+	auto &context = *transaction.GetConnection().context;
+	// the column id is filled under its pending name and renamed into place last, so a stopped step starts over
+	string update_query;
+	if (!columns.has_transform) {
+		update_query += "ALTER TABLE {METADATA_CATALOG}.ducklake_sort_expression ADD COLUMN transform VARCHAR;\n";
+	}
+	if (!columns.has_pending_column_id) {
+		update_query += StringUtil::Format(
+		    "ALTER TABLE {METADATA_CATALOG}.ducklake_sort_expression ADD COLUMN %s BIGINT;\n", PENDING_SORT_KEY_COLUMN);
+	}
+	for (auto &sort_expression : expressions) {
+		auto parsed = Parser::GetBuiltinParser().ParseExpressionList(sort_expression.expression);
+		if (parsed.size() != 1) {
+			continue;
+		}
+		auto key = DuckLakeTableEntry::GetSortKey(
+		    &context, *parsed[0], [&](const Identifier &name) -> optional<pair<FieldIndex, LogicalType>> {
+			    for (auto &column : sort_expression.columns) {
+				    if (std::get<1>(column) == name) {
+					    return make_pair(std::get<0>(column), std::get<2>(column));
+				    }
+			    }
+			    return nullopt;
+		    });
+		if (!key) {
+			continue;
+		}
+		update_query += StringUtil::Format(
+		    "UPDATE {METADATA_CATALOG}.ducklake_sort_expression SET %s = %d, transform = %s WHERE sort_id = %d "
+		    "AND sort_key_index = %d;\n",
+		    PENDING_SORT_KEY_COLUMN, key->field_id.index,
+		    SQLString(DuckLakePartitionUtils::TransformToString(key->transform)), sort_expression.sort_id,
+		    sort_expression.sort_key_index);
+	}
+	update_query += StringUtil::Format("ALTER TABLE {METADATA_CATALOG}.ducklake_sort_expression RENAME COLUMN %s TO "
+	                                   "column_id;\n",
+	                                   PENDING_SORT_KEY_COLUMN);
+	ExecuteMigration(update_query, false, from_version, "2.0-dev1");
 }
 
 void DuckLakeMetadataManager::MigrateInlinedColumnNames(bool probe_renamed) {
@@ -3213,13 +3317,13 @@ DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnaps
 	return BuildCatalogForSnapshot(
 	    snapshot, [this](DuckLakeSnapshot s, string q) { return Query(s, q); }, ducklake_catalog.DataPath(),
 	    ducklake_catalog.Separator(), ducklake_catalog.SupportsV1_1Metadata(), ducklake_catalog.SupportsRowVisibility(),
-	    ducklake_catalog.AttachedChain());
+	    ducklake_catalog.SupportsSortKeyColumns(), ducklake_catalog.AttachedChain());
 }
 
 DuckLakeCatalogInfo DuckLakeMetadataManager::BuildCatalogForSnapshot(
     DuckLakeSnapshot snapshot, const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
     const string &base_data_path, const string &separator, bool supports_v1_1_metadata, bool row_visibility,
-    const DuckLakeBranchChain &chain) {
+    bool sort_key_columns, const DuckLakeBranchChain &chain) {
 	DuckLakeCatalogInfo catalog;
 	// load the schema information
 	string parent_schema_select = supports_v1_1_metadata ? ", parent_schema_id" : "";
@@ -3505,13 +3609,15 @@ ORDER BY part.table_id ASC, partition_id ASC, partition_key_index ASC
 	}
 
 	// load sort information
+	string sort_key_select = sort_key_columns ? ", sort_expr.column_id, sort_expr.transform" : "";
 	result = query_executor(snapshot, StringUtil::Format(R"(
-SELECT sort.sort_id, sort.table_id, sort_expr.sort_key_index, sort_expr.expression, sort_expr.dialect, sort_expr.sort_direction, sort_expr.null_order
+SELECT sort.sort_id, sort.table_id, sort_expr.sort_key_index, sort_expr.expression, sort_expr.dialect, sort_expr.sort_direction, sort_expr.null_order%s
 FROM {METADATA_CATALOG}.ducklake_sort_info sort
 JOIN {METADATA_CATALOG}.ducklake_sort_expression sort_expr USING (sort_id)
 WHERE %s
 ORDER BY sort.table_id ASC, sort.sort_id ASC, sort_expr.sort_key_index ASC
 )",
+	                                                     sort_key_select,
 	                                                     LiveRowFilter(row_visibility, chain, "sort", "sort")));
 	result->ThrowIfError("Failed to get sort information from DuckLake: ");
 	auto &sorts = catalog.sorts;
@@ -3539,7 +3645,38 @@ ORDER BY sort.table_id ASC, sort.sort_id ASC, sort_expr.sort_key_index ASC
 		auto null_order_str = row.GetValue<string>(6);
 		sort_field.null_order = (StringUtil::CIEquals(null_order_str, "NULLS_FIRST") ? OrderByNullType::NULLS_FIRST
 		                                                                             : OrderByNullType::NULLS_LAST);
+		if (sort_key_columns && !row.IsNull(7)) {
+			DuckLakePartitionField key;
+			key.field_id = FieldIndex(row.GetValue<uint64_t>(7));
+			key.transform = DuckLakePartitionUtils::ParseTransform(row.GetValue<string>(8));
+			sort_field.key = key;
+		}
 		sort_entry.fields.push_back(std::move(sort_field));
+	}
+	// A rename keeps a spec whose key follows its column, so the stored expression can name the column by an older
+	// name. Every reader of the catalog, also a REST client, which gets no keys, sees the key as the column is named
+	// at the snapshot.
+	for (auto &sort_entry : sorts) {
+		auto table = std::find_if(catalog.tables.begin(), catalog.tables.end(),
+		                          [&](const DuckLakeTableInfo &info) { return info.id == sort_entry.table_id; });
+		for (auto &field : sort_entry.fields) {
+			if (!field.key) {
+				continue;
+			}
+			optional_ptr<const DuckLakeColumnInfo> key_column;
+			if (table != catalog.tables.end() && IsDuckDBDialect(field.dialect)) {
+				for (auto &column : table->columns) {
+					if (column.id == field.key->field_id) {
+						key_column = column;
+					}
+				}
+			}
+			if (!key_column) {
+				field.key = nullopt;
+				continue;
+			}
+			field.expression = DuckLakePartitionUtils::GetKeyExpression(*field.key, key_column->name)->ToString();
+		}
 	}
 
 	return catalog;
@@ -8633,7 +8770,8 @@ string DuckLakeMetadataManager::WriteNewPartitionKeys(const vector<DuckLakeParti
 }
 
 string DuckLakeMetadataManager::WriteNewSortKeys(const vector<DuckLakeSortInfo> &existing_sorts,
-                                                 const vector<DuckLakeSortInfo> &new_sorts, bool row_visibility) {
+                                                 const vector<DuckLakeSortInfo> &new_sorts, bool row_visibility,
+                                                 bool sort_key_columns) {
 	if (new_sorts.empty()) {
 		return {};
 	}
@@ -8660,20 +8798,33 @@ string DuckLakeMetadataManager::WriteNewSortKeys(const vector<DuckLakeSortInfo> 
 		for (auto &field : sort.fields) {
 			string sort_direction = (field.sort_direction == OrderType::DESCENDING ? "DESC" : "ASC");
 			string null_order = (field.null_order == OrderByNullType::NULLS_FIRST ? "NULLS_FIRST" : "NULLS_LAST");
-			sort_expressions.push_back(StringUtil::Format("(%d, %d, %d, %s, %s, %s, %s)", sort_id, sort.table_id.index,
-			                                              field.sort_key_index, SQLString(field.expression),
-			                                              SQLString(field.dialect), SQLString(sort_direction),
-			                                              SQLString(null_order)));
+			auto sort_expression = StringUtil::Format(
+			    "(%d, %d, %d, %s, %s, %s, %s", sort_id, sort.table_id.index, field.sort_key_index,
+			    SQLString(field.expression), SQLString(field.dialect), SQLString(sort_direction), SQLString(null_order));
+			if (sort_key_columns && field.key) {
+				sort_expression += StringUtil::Format(
+				    ", %d, %s", field.key->field_id.index,
+				    SQLString(DuckLakePartitionUtils::TransformToString(field.key->transform)));
+			} else if (sort_key_columns) {
+				sort_expression += ", NULL, NULL";
+			}
+			sort_expressions.push_back(sort_expression + ")");
 		}
 	};
 	auto altered_tables = AppendNewSpecs(existing_sorts, new_sorts, append_sort);
 	string target =
 	    row_visibility ? "ducklake_sort_info (sort_id, table_id, begin_snapshot, branch_id)" : "ducklake_sort_info";
+	// a migration adds the key columns in another order than a new catalog creates them
+	string expression_target = "ducklake_sort_expression";
+	if (sort_key_columns) {
+		expression_target += " (sort_id, table_id, sort_key_index, expression, dialect, sort_direction, null_order, "
+		                     "column_id, transform)";
+	}
 	// the ends of the replaced sorts come first, the rows added below are born at the commit snapshot
 	return EndRowsById("sort", "table_id", altered_tables, row_visibility) + InsertValuesSql(target, sort_values) +
 	       InsertValuesSql("ducklake_sort_visibility (branch_id, sort_id, row_branch_id, row_snapshot, end_snapshot)",
 	                       sort_ends) +
-	       InsertValuesSql("ducklake_sort_expression", sort_expressions);
+	       InsertValuesSql(expression_target, sort_expressions);
 }
 
 string DuckLakeMetadataManager::WriteNewTableOptions(const vector<DuckLakeConfigOption> &new_options) {

@@ -11,13 +11,13 @@
 
 namespace duckdb {
 
+bool DuckLakeSort::IsStable() const {
+	return std::all_of(fields.begin(), fields.end(),
+	                   [](const DuckLakeSortFieldInfo &field) { return field.key.has_value(); });
+}
+
 optional_idx DuckLakeSort::WrittenSortId() const {
-	for (auto &field : fields) {
-		if (!IsDuckDBDialect(field.dialect)) {
-			return optional_idx();
-		}
-	}
-	return sort_id;
+	return IsStable() ? optional_idx(sort_id) : optional_idx();
 }
 
 //! Replace the column references of a sort expression with the inlined column of the same field

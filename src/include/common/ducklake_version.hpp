@@ -48,6 +48,11 @@ inline bool SupportsRowVisibility(DuckLakeVersion version) {
 inline bool SupportsDataFileOrder(DuckLakeVersion version) {
 	return version >= DuckLakeVersion::V2_0_DEV1;
 }
+//! Whether the sort expressions record the column and transform of a sort key written as a partition key, an
+//! addition of 2.0
+inline bool SupportsSortKeyColumns(DuckLakeVersion version) {
+	return version >= DuckLakeVersion::V2_0_DEV1;
+}
 
 DuckLakeVersion DuckLakeVersionFromString(const string &version_str);
 //! The versions this build attaches without a migration, the releases and the version it writes

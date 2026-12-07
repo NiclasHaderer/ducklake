@@ -3,6 +3,9 @@
 #include "storage/ducklake_table_entry.hpp"
 #include "duckdb/common/hive_partitioning.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -69,6 +72,21 @@ DuckLakeTransform DuckLakePartitionUtils::ParseTransform(string transform) {
 		throw InvalidInputException("Unsupported partition transform %s", transform);
 	}
 	return result;
+}
+
+unique_ptr<ParsedExpression> DuckLakePartitionUtils::GetKeyExpression(const DuckLakePartitionField &field,
+                                                                      const Identifier &column_name) {
+	unique_ptr<ParsedExpression> column = make_uniq<ColumnRefExpression>(column_name);
+	if (field.transform.type == DuckLakeTransformType::IDENTITY) {
+		return column;
+	}
+	vector<unique_ptr<ParsedExpression>> children;
+	if (field.transform.type == DuckLakeTransformType::BUCKET) {
+		children.push_back(
+		    make_uniq<ConstantExpression>(Literal::Integer(NumericCast<int64_t>(field.transform.bucket_count))));
+	}
+	children.push_back(std::move(column));
+	return make_uniq<FunctionExpression>(Identifier(GetTransformName(field.transform.type)), std::move(children));
 }
 
 string DuckLakePartitionUtils::GetPartitionKeyName(DuckLakeTransformType transform_type, const string &field_name,

@@ -22,6 +22,8 @@
 #include "storage/ducklake_inlined_data.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
 #include "duckdb/common/enums/order_type.hpp"
+#include "duckdb/common/optional.hpp"
+#include "storage/ducklake_partition_data.hpp"
 
 namespace duckdb {
 struct DuckLakeVariantStatsInfo;
@@ -262,9 +264,18 @@ struct DuckLakeSortFieldInfo {
 	string dialect;
 	OrderType sort_direction;
 	OrderByNullType null_order;
+	//! The column and transform of an expression written as a partition key. The sort evaluates it as the partition
+	//! key, not as SQL, so it orders the same in every session and follows its column through renames.
+	optional<DuckLakePartitionField> key;
 	bool operator==(const DuckLakeSortFieldInfo &new_field) const {
-		return expression == new_field.expression && dialect == new_field.dialect &&
-		       sort_direction == new_field.sort_direction && null_order == new_field.null_order;
+		if (dialect != new_field.dialect || sort_direction != new_field.sort_direction ||
+		    null_order != new_field.null_order) {
+			return false;
+		}
+		if (key || new_field.key) {
+			return key == new_field.key;
+		}
+		return expression == new_field.expression;
 	}
 };
 

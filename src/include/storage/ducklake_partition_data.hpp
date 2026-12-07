@@ -14,6 +14,8 @@
 
 namespace duckdb {
 class BaseStatistics;
+class Identifier;
+class ParsedExpression;
 class DuckLakeFieldData;
 class DuckLakeTableEntry;
 class LogicalCopyToFile;
@@ -64,6 +66,9 @@ struct DuckLakePartitionUtils {
 	//! The transform as the catalog stores it, the name of its type or bucket(N)
 	static string TransformToString(const DuckLakeTransform &transform);
 	static DuckLakeTransform ParseTransform(string transform);
+	//! The key as it is written in SQL, e.g. year(ts) or bucket(4, id)
+	static unique_ptr<ParsedExpression> GetKeyExpression(const DuckLakePartitionField &field,
+	                                                     const Identifier &column_name);
 
 	//! Get the hive partition key name for a partition field, while also resolving name collisions e.g., year_dt
 	static string GetPartitionKeyName(DuckLakeTransformType transform_type, const string &field_name,
