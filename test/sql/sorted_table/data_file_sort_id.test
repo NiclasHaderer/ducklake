@@ -356,7 +356,7 @@ SELECT count(*), count(sort_id) FROM meta.ducklake_data_file WHERE table_id = me
 ----
 2	0
 
-# a sort key in another dialect is not sorted by, so the files are only partially sorted
+# a sort expression in another dialect, which records no key, is not sorted by, so the files are only partially sorted
 statement ok
 CREATE TABLE dia(i INTEGER, j INTEGER)
 
@@ -364,7 +364,7 @@ statement ok
 ALTER TABLE dia SET SORTED BY (i, j)
 
 statement ok
-UPDATE meta.ducklake_sort_expression SET dialect = 'spark' WHERE table_id = memory.table_id_of('dia') AND sort_key_index = 0
+UPDATE meta.ducklake_sort_expression SET dialect = 'spark', column_id = NULL, transform = NULL WHERE table_id = memory.table_id_of('dia') AND sort_key_index = 0
 
 statement ok
 USE memory

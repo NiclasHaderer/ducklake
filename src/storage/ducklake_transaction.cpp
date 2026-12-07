@@ -1019,6 +1019,8 @@ unique_ptr<Connection> DuckLakeTransaction::NewMetadataConnection() {
 	Settings::Set<CatalogErrorMaxSchemasSetting>(*result->context, SetScope::SESSION, Value::UBIGINT(0));
 	// metadata queries rely on ascending ORDER BY, which a global SET default_order would change
 	Settings::Set<DefaultOrderSetting>(*result->context, SetScope::SESSION, Value("ASC"));
+	// a flush sorts the inlined rows by a sort key here, which a global SET default_collation would reorder
+	Settings::Set<DefaultCollationSetting>(*result->context, SetScope::SESSION, Value(""));
 	// commit retries read the errors of metadata queries, which a global SET errors_as_json would turn into JSON
 	Settings::Set<ErrorsAsJSONSetting>(*result->context, SetScope::SESSION, Value::BOOLEAN(false));
 	return result;

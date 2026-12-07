@@ -23,7 +23,9 @@ struct DuckLakeSort {
 	optional_idx local_sort_id;
 	vector<DuckLakeSortFieldInfo> fields;
 
-	//! The id a file sorted by this spec records, invalid when a skipped field leaves the file only partially sorted
+	//! Whether every field is written as a partition key, so the sort orders rows the same in every session
+	bool IsStable() const;
+	//! The id a file sorted by this spec records, invalid unless the sort is stable
 	optional_idx WrittenSortId() const;
 
 	//! Build a SQL ORDER BY clause from the bound sort orders, mapping inlined columns

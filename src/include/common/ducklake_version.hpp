@@ -44,7 +44,8 @@ inline bool SupportsFileVisibilityEvents(DuckLakeVersion version) {
 inline bool SupportsRowVisibility(DuckLakeVersion version) {
 	return version >= DuckLakeVersion::V2_0_DEV1;
 }
-//! Whether the data files record the order of their rows, an addition of 2.0
+//! Whether the data files record the order of their rows, and the sort expressions the column and transform of a sort
+//! key written as a partition key, additions of 2.0
 inline bool SupportsDataFileOrder(DuckLakeVersion version) {
 	return version >= DuckLakeVersion::V2_0_DEV1;
 }
