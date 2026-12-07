@@ -16,6 +16,16 @@ bool DuckLakeSort::IsStable() const {
 	                   [](const DuckLakeSortFieldInfo &field) { return field.key.has_value(); });
 }
 
+vector<DuckLakePartitionField> DuckLakeSort::GetKeys() const {
+	vector<DuckLakePartitionField> keys;
+	for (auto &field : fields) {
+		if (field.key) {
+			keys.push_back(*field.key);
+		}
+	}
+	return keys;
+}
+
 optional_idx DuckLakeSort::WrittenSortId() const {
 	return IsStable() ? optional_idx(sort_id) : optional_idx();
 }

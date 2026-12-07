@@ -251,7 +251,7 @@ struct DuckLakePartitionInfo {
 	optional_idx id;
 	TableIndex table_id;
 	vector<DuckLakePartitionFieldInfo> fields;
-	//! Replaces the current spec even if it has the same fields
+	//! Replaces the current spec even if it has the same fields, as when a retype changed the buckets of a key
 	bool replaces_equal_spec = false;
 	bool operator==(const DuckLakePartitionInfo &new_partition) const {
 		return table_id == new_partition.table_id && fields == new_partition.fields;
@@ -283,6 +283,8 @@ struct DuckLakeSortInfo {
 	optional_idx id;
 	TableIndex table_id;
 	vector<DuckLakeSortFieldInfo> fields;
+	//! See DuckLakePartitionInfo::replaces_equal_spec
+	bool replaces_equal_spec = false;
 	bool operator==(const DuckLakeSortInfo &new_sort) const {
 		return table_id == new_sort.table_id && fields == new_sort.fields;
 	}

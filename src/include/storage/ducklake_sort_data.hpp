@@ -25,6 +25,8 @@ struct DuckLakeSort {
 
 	//! Whether every field is written as a partition key, so the sort orders rows the same in every session
 	bool IsStable() const;
+	//! The keys of the fields written as partition keys
+	vector<DuckLakePartitionField> GetKeys() const;
 	//! The id a file sorted by this spec records, invalid unless the sort is stable
 	optional_idx WrittenSortId() const;
 
