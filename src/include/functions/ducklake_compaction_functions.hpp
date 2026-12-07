@@ -97,12 +97,16 @@ public:
 	//! Sort the scan of a schema version of the table by the sort of its latest version
 	static unique_ptr<LogicalOperator> InsertSort(Binder &binder, unique_ptr<LogicalOperator> &plan,
 	                                              DuckLakeTableEntry &table, const DuckLakeTableEntry &latest_table,
-	                                              optional_ptr<DuckLakeSort> sort_data);
+	                                              optional_ptr<DuckLakeSort> sort_data,
+	                                              optional_ptr<bool> depends_on_session = nullptr);
 	static vector<OrderByNode> ParseSortOrders(const DuckLakeSort &sort_data);
 	//! Bind ORDER BY expressions against a column list + table name (works before a table entry exists).
+	//! depends_on_session: whether their order can change while the sort spec stays the same (then files get no sort
+	//! id)
 	static vector<BoundOrderByNode> BindSortOrders(Binder &binder, SchemaCatalogEntry &schema,
 	                                               const ColumnList &columns, const Identifier &table_name,
-	                                               TableIndex table_index, const vector<OrderByNode> &pre_bound_orders);
+	                                               TableIndex table_index, const vector<OrderByNode> &pre_bound_orders,
+	                                               optional_ptr<bool> depends_on_session = nullptr);
 	static DuckLakeTableEntry &GetLatestTableEntry(DuckLakeCatalog &catalog, DuckLakeTransaction &transaction,
 	                                               const DuckLakeTableEntry &table);
 	static unique_ptr<LogicalOperator>

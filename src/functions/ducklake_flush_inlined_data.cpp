@@ -237,7 +237,8 @@ public:
 //// Compaction Command Generator
 ////===--------------------------------------------------------------------===//
 static string GetFlushSortOrderSQL(ClientContext &context, DuckLakeCatalog &catalog, DuckLakeTransaction &transaction,
-                                   Binder &binder, const DuckLakeTableEntry &table, optional_ptr<DuckLakeSort> &sort) {
+                                   Binder &binder, const DuckLakeTableEntry &table, optional_ptr<DuckLakeSort> &sort,
+                                   bool &sort_depends_on_session) {
 	// use the latest sort setting, including one set earlier in this transaction
 	auto &latest_table = DuckLakeCompactor::GetLatestTableEntry(catalog, transaction, table);
 	auto sort_data = latest_table.GetSortData();
@@ -246,8 +247,9 @@ static string GetFlushSortOrderSQL(ClientContext &context, DuckLakeCatalog &cata
 	}
 	auto orders = DuckLakeCompactor::ParseSortOrders(*sort_data);
 	// bind in the user context so an invalid sort reports the same error as an insert
-	auto bound_orders = DuckLakeCompactor::BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(),
-	                                                      latest_table.name, binder.GenerateTableIndex(), orders);
+	auto bound_orders =
+	    DuckLakeCompactor::BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(), latest_table.name,
+	                                      binder.GenerateTableIndex(), orders, sort_depends_on_session);
 	for (auto &order : bound_orders) {
 		if (order.expression->IsVolatile()) {
 			// a volatile key has no stable order to sort the flushed rows by
@@ -272,7 +274,9 @@ static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, 
 	auto &table = *table_entry;
 
 	optional_ptr<DuckLakeSort> sort;
-	auto sort_order_sql = GetFlushSortOrderSQL(context, catalog, transaction, binder, table, sort);
+	bool sort_depends_on_session = false;
+	auto sort_order_sql =
+	    GetFlushSortOrderSQL(context, catalog, transaction, binder, table, sort, sort_depends_on_session);
 	optional_idx partition_id;
 	auto partition_data = table.GetPartitionData();
 	if (partition_data) {
@@ -291,7 +295,7 @@ static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, 
 	    copy);
 
 	copy->table_index = binder.GenerateTableIndex();
-	auto sort_id = DuckLakeInsert::PreserveSortedOrder(*copy, sort);
+	auto sort_id = DuckLakeInsert::PreserveSortedOrder(*copy, sort, sort_depends_on_session);
 	copy->children.push_back(std::move(root));
 
 	// followed by the compaction operator (that writes the results back to the

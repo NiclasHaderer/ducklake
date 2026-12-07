@@ -81,6 +81,8 @@ struct DuckLakeInsertPipeline {
 	optional_idx sort_id;
 	//! Whether the sort keys depend on the session, like getvariable()
 	bool sort_requires_rebind = false;
+	//! Whether the order of the sorted rows can change without the sort spec changing, see BindSortOrders
+	bool sort_depends_on_session = false;
 
 	PhysicalOperator &AttachInsert(PhysicalOperator &insert, PhysicalOperator &copy);
 };
@@ -148,9 +150,11 @@ public:
 	static PhysicalOperator &PlanCopyForInsert(ClientContext &context, PhysicalPlanGenerator &planner,
 	                                           DuckLakeCopyInput &copy_input, DuckLakeInsertPipeline &pipeline);
 	//! Makes the copy keep the order of its input, sorted by sort, across the files it rotates. Returns the sort id
-	//! the written files record, invalid when the copy interleaves the rows (partitioned or per-thread output) or they
-	//! do not end up ordered by every field of sort.
-	static optional_idx PreserveSortedOrder(LogicalCopyToFile &copy, optional_ptr<DuckLakeSort> sort);
+	//! the written files record, invalid when the copy interleaves the rows (partitioned or per-thread output), they
+	//! do not end up ordered by every field of sort, or that order can change without the sort spec changing
+	//! (sort_depends_on_session).
+	static optional_idx PreserveSortedOrder(LogicalCopyToFile &copy, optional_ptr<DuckLakeSort> sort,
+	                                        bool sort_depends_on_session);
 	static PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner,
 	                                    DuckLakeTableEntry &table, string encryption_key);
 	static void RemoveEmptyFiles(ClientContext &context, DuckLakeInsertGlobalState &gstate);

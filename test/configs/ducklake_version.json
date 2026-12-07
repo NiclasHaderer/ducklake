@@ -75,6 +75,7 @@
         "test/sql/migration/v20_data_file_order_migration.test",
         "test/sql/retry/sort_spec_commit_retry.test",
         "test/sql/retry/write_id_commit_retry.test",
+        "test/sql/sorted_table/data_file_sort_id_session.test",
         "test/sql/sorted_table/sorted_write_files_disjoint.test",
         "test/sql/sorted_table/data_file_sort_id.test"
       ]
