@@ -1417,17 +1417,6 @@ unique_ptr<DuckLakeSort> DuckLakeTableEntry::BuildSortData(ClientContext &contex
 		// older catalogs cannot store the key, so the spec would mean something else once it is read back
 		if (transaction.GetCatalog().SupportsSortKeyColumns()) {
 			sort_field.key = GetSortKey(&context, *order_node.expression, find_column);
-			auto &expr = *order_node.expression;
-			if (!sort_field.key && expr.GetExpressionType() == ExpressionType::FUNCTION &&
-			    expr.Cast<FunctionExpression>().GetQualifiedName().Schema().empty() &&
-			    expr.Cast<FunctionExpression>().GetQualifiedName().Catalog().empty() &&
-			    StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "bucket")) {
-				// SQL has no bucket function, so report why the key is not a partition key instead of every insert
-				// failing to bind it
-				auto key = GetPartitionField(transaction.GetCatalog(), columns, field_data, expr);
-				auto &column = *field_data.GetByFieldIndex(key.field_id);
-				DuckLakePartitionUtils::VerifyTransformSupportsType(context, key, column.Name(), column.Type());
-			}
 		}
 		if (sort_field.key) {
 			sort_field.key->partition_key_index = order_node_idx;
