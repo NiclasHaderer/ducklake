@@ -187,3 +187,64 @@ query I
 SELECT memory.sort_ids('reset_in_transaction')
 ----
 [2, 0, 3]
+
+# rows inlined before the retype are sorted by the buckets of the old type, so their flushed file records no sort id
+statement ok
+CREATE TABLE inlined(b BIGINT, k INTEGER)
+
+statement ok
+CALL dl.set_option('data_inlining_row_limit', 1000, table_name => 'inlined')
+
+statement ok
+ALTER TABLE inlined SET SORTED BY (bucket(8, b), k)
+
+statement ok
+INSERT INTO inlined SELECT i, i FROM range(30) r(i)
+
+statement ok
+ALTER TABLE inlined ALTER b TYPE HUGEINT
+
+statement ok
+CALL ducklake_flush_inlined_data('dl', table_name => 'inlined')
+
+statement ok
+CALL dl.set_option('data_inlining_row_limit', 0, table_name => 'inlined')
+
+statement ok
+INSERT INTO inlined SELECT i, i FROM range(30, 60) r(i)
+
+query II
+SELECT count(*) FILTER (sort_id IS NULL), count(*) FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id)
+WHERE t.table_name = 'inlined' AND f.data_file_id NOT IN (SELECT data_file_id FROM meta.ducklake_file_visibility WHERE is_delete)
+----
+1	2
+
+query I
+SELECT list(k ORDER BY file_row_number) = list(k ORDER BY (murmur3_32(b) & 2147483647) % 8, k) FROM inlined WHERE k >= 30
+----
+true
+
+# also when a struct field of the key column is renamed
+statement ok
+CREATE TABLE inlined_struct(c STRUCT(x INTEGER), k INTEGER)
+
+statement ok
+CALL dl.set_option('data_inlining_row_limit', 1000, table_name => 'inlined_struct')
+
+statement ok
+ALTER TABLE inlined_struct SET SORTED BY (bucket(4, c), k)
+
+statement ok
+INSERT INTO inlined_struct SELECT {'x': i}, i FROM range(10) r(i)
+
+statement ok
+ALTER TABLE inlined_struct RENAME c.x TO y
+
+statement ok
+CALL ducklake_flush_inlined_data('dl', table_name => 'inlined_struct')
+
+query II
+SELECT count(*) FILTER (sort_id IS NULL), count(*) FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id)
+WHERE t.table_name = 'inlined_struct' AND f.data_file_id NOT IN (SELECT data_file_id FROM meta.ducklake_file_visibility WHERE is_delete)
+----
+1	1
