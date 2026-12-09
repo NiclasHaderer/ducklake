@@ -681,6 +681,24 @@ struct DuckLakeMergeAdjacentOptions {
 	Value older_than;
 };
 
+//! The statistics of one column in one data file, as far as the catalog has them
+struct DuckLakeFileKeyStats {
+	//! Whether the catalog has a ducklake_file_column_stats row for this file and column that knows its null_count
+	bool has_stats = false;
+	//! Whether min and max are both set
+	bool has_min_max = false;
+	string min;
+	string max;
+	idx_t null_count = 0;
+	idx_t value_count = 0;
+	//! Whether the catalog says that the bound is a value of the file. A catalog that does not record it leaves open
+	//! whether a string was truncated
+	bool min_is_exact = false;
+	bool max_is_exact = false;
+	//! False only when the catalog says that the file holds no NaN, which min and max leave out
+	bool can_contain_nan = true;
+};
+
 struct DuckLakeFileSizeOptions : public DuckLakeMergeAdjacentOptions {
 	DuckLakeFileSizeOptions(const DuckLakeMergeAdjacentOptions &options, idx_t target_file_size)
 	    : DuckLakeMergeAdjacentOptions(options), target_file_size(target_file_size) {

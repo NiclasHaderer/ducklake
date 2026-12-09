@@ -20,6 +20,7 @@ add_library(
   ducklake_options.cpp
   ducklake_register_metadata_profile.cpp
   ducklake_settings.cpp
+  ducklake_sort_layout.cpp
   ducklake_table_changes.cpp
   ducklake_table_info.cpp
   ducklake_table_insertions.cpp
