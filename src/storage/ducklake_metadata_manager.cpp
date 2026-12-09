@@ -703,16 +703,26 @@ string DuckLakeMetadataManager::GetColumnMappingTableStatementV2_0() {
 }
 
 void DuckLakeMetadataManager::MigrateV11() {
-	auto duplicates = Query(R"(
-SELECT mapping_id FROM {METADATA_CATALOG}.ducklake_column_mapping GROUP BY mapping_id HAVING COUNT(*) > 1
-ORDER BY mapping_id LIMIT 1)");
-	duplicates->ThrowIfError("Failed to migrate DuckLake from v1.1 to v2.0-dev1: ");
-	for (auto &row : *duplicates) {
+	auto invalid_mappings = Query(R"(
+SELECT mapping_id, STRING_AGG(CAST(table_id AS VARCHAR), ', ' ORDER BY table_id)
+FROM {METADATA_CATALOG}.ducklake_column_mapping
+GROUP BY mapping_id HAVING mapping_id IS NULL OR COUNT(*) > 1
+ORDER BY mapping_id NULLS FIRST LIMIT 1)");
+	invalid_mappings->ThrowIfError("Failed to migrate DuckLake from v1.1 to v2.0-dev1: ");
+	for (auto &row : *invalid_mappings) {
+		auto table_ids = row.GetValue<string>(1);
+		if (row.IsNull(0)) {
+			throw InvalidInputException(
+			    "Failed to migrate DuckLake from v1.1 to v2.0-dev1: ducklake_column_mapping has rows without a "
+			    "mapping_id (table_id %s). Attach the catalog with DUCKLAKE_VERSION '1.1' to keep using it without "
+			    "migrating",
+			    table_ids);
+		}
 		throw InvalidInputException(
 		    "Failed to migrate DuckLake from v1.1 to v2.0-dev1: mapping_id %d appears more than once in "
-		    "ducklake_column_mapping, so the data files that reference it have no unique name map. Attach the catalog "
-		    "with DUCKLAKE_VERSION '1.1' to keep using it without migrating",
-		    row.GetValue<int64_t>(0));
+		    "ducklake_column_mapping (table_id %s), so the data files that reference it have no unique name map. "
+		    "Attach the catalog with DUCKLAKE_VERSION '1.1' to keep using it without migrating",
+		    row.GetValue<int64_t>(0), table_ids);
 	}
 	// rebuilt instead of altered, since not every metadata backend can add a primary key to an existing table
 	auto migrate_query = GetSnapshotTagTableStatement() + R"(

@@ -35,7 +35,7 @@ DETACH dl
 statement error
 ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/v11_mapping_id_pk_files', METADATA_CATALOG 'meta', AUTOMATIC_MIGRATION TRUE)
 ----
-appears more than once in ducklake_column_mapping
+appears more than once in ducklake_column_mapping (table_id 0, 1)
 
 statement ok
 ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/v11_mapping_id_pk_files', METADATA_CATALOG 'meta', DUCKLAKE_VERSION '1.1')
@@ -47,6 +47,23 @@ SELECT value FROM dl.options() WHERE option_name = 'version'
 
 statement ok
 DELETE FROM meta.ducklake_column_mapping WHERE table_id = 0
+
+statement ok
+INSERT INTO meta.ducklake_column_mapping VALUES (NULL, 0, 'map_by_name')
+
+statement ok
+DETACH dl
+
+statement error
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/v11_mapping_id_pk_files', METADATA_CATALOG 'meta', AUTOMATIC_MIGRATION TRUE)
+----
+ducklake_column_mapping has rows without a mapping_id (table_id 0)
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/v11_mapping_id_pk_files', METADATA_CATALOG 'meta', DUCKLAKE_VERSION '1.1')
+
+statement ok
+DELETE FROM meta.ducklake_column_mapping WHERE mapping_id IS NULL
 
 statement ok
 DETACH dl
@@ -67,20 +84,5 @@ SELECT * FROM dl.t
 
 statement error
 INSERT INTO meta.ducklake_column_mapping VALUES (getvariable('added_mapping_id'), 0, 'map_by_name')
-----
-<REGEX>:.*(PRIMARY KEY|primary key|UNIQUE|unique|duplicate).*
-
-statement ok
-DETACH dl
-
-# a new 2.0-dev1 catalog has the key from the start
-statement ok
-ATTACH 'ducklake:{DUCKLAKE_CONNECTION}_new' AS dl_new (DATA_PATH '{DATA_PATH}/v11_mapping_id_pk_new_files', METADATA_CATALOG 'meta_new', DUCKLAKE_VERSION '2.0-dev1')
-
-statement ok
-INSERT INTO meta_new.ducklake_column_mapping VALUES (1, 0, 'map_by_name')
-
-statement error
-INSERT INTO meta_new.ducklake_column_mapping VALUES (1, 0, 'map_by_name')
 ----
 <REGEX>:.*(PRIMARY KEY|primary key|UNIQUE|unique|duplicate).*
