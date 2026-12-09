@@ -1,0 +1,460 @@
+# name: test/sql/sorted_table/merge_adjacent_sort_key_ranges.test
+# description: a merge of a table sorted by keys with file statistics combines files in the order of their key ranges, and never grows over a live file that it does not merge
+# group: [sorted_table]
+
+require ducklake
+
+require parquet
+
+require icu
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/merge_adjacent_sort_key_ranges', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+# a file of 100 rows is below the target size, two of them are about the target size, one of 2000 rows is above it
+statement ok
+CALL dl.set_option('target_file_size', '9KB')
+
+# files are packed in the order of their keys, and each merge reads its files in the order they were written, so
+# files that are adjacent in row ids still merge into one file that keeps their row ids
+statement ok
+CREATE TABLE packed(k BIGINT, v VARCHAR)
+
+statement ok
+ALTER TABLE packed SET SORTED BY (k)
+
+statement ok
+INSERT INTO packed SELECT i, md5(i::VARCHAR) FROM range(0, 100) r(i)
+
+statement ok
+INSERT INTO packed SELECT i, md5(i::VARCHAR) FROM range(100, 200) r(i)
+
+statement ok
+INSERT INTO packed SELECT i, md5(i::VARCHAR) FROM range(300, 400) r(i)
+
+statement ok
+SET VARIABLE third_insert = (SELECT max(snapshot_id) FROM dl.snapshots())
+
+statement ok
+INSERT INTO packed SELECT i, md5(i::VARCHAR) FROM range(200, 300) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'packed')
+
+query II
+SELECT min(k), max(k) FROM packed GROUP BY filename ORDER BY ALL
+----
+0	199
+200	399
+
+query I
+SELECT f.row_id_start FROM __ducklake_metadata_dl.ducklake_data_file f JOIN __ducklake_metadata_dl.ducklake_table t USING (table_id) WHERE t.table_name = 'packed' AND f.data_file_id NOT IN (SELECT data_file_id FROM __ducklake_metadata_dl.ducklake_file_visibility WHERE is_delete) ORDER BY ALL
+----
+0
+200
+
+query II
+SELECT count(*), max(k) FROM packed AT (VERSION => getvariable('third_insert'))
+----
+300	399
+
+# a merge does not grow over a live file that it does not merge, here one too large to merge that overlaps a candidate
+statement ok
+CREATE TABLE gap(k BIGINT, v VARCHAR)
+
+statement ok
+ALTER TABLE gap SET SORTED BY (k)
+
+statement ok
+INSERT INTO gap SELECT i, md5(i::VARCHAR) FROM range(0, 11) r(i)
+
+statement ok
+INSERT INTO gap SELECT 5 + i % 21, md5(i::VARCHAR) FROM range(0, 2000) r(i)
+
+statement ok
+INSERT INTO gap SELECT i, md5(i::VARCHAR) FROM range(30, 36) r(i)
+
+statement ok
+INSERT INTO gap SELECT i, md5(i::VARCHAR) FROM range(36, 41) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'gap')
+
+query III
+SELECT min(k), max(k), count(*) FROM gap GROUP BY filename ORDER BY ALL
+----
+0	10	11
+5	25	2000
+30	40	11
+
+# a wide file is too large to share a pack with the file after it, so it does not bridge the gap between the later
+# files, which a live file reaches into
+statement ok
+CREATE TABLE bridged(k BIGINT, v VARCHAR)
+
+statement ok
+ALTER TABLE bridged SET SORTED BY (k)
+
+statement ok
+INSERT INTO bridged SELECT i % 101, md5(i::VARCHAR) FROM range(0, 180) r(i)
+
+statement ok
+INSERT INTO bridged SELECT 10, md5(i::VARCHAR) FROM range(0, 100) r(i)
+
+statement ok
+INSERT INTO bridged SELECT 50, md5(i::VARCHAR) FROM range(0, 2000) r(i)
+
+statement ok
+INSERT INTO bridged SELECT 90, md5(i::VARCHAR) FROM range(0, 100) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'bridged')
+
+query III
+SELECT min(k), max(k), count(*) FROM bridged GROUP BY filename ORDER BY ALL
+----
+0	100	180
+10	10	100
+50	50	2000
+90	90	100
+
+# max_compacted_files counts the merges in the order of the keys
+statement ok
+CREATE TABLE limited(k BIGINT, v VARCHAR)
+
+statement ok
+ALTER TABLE limited SET SORTED BY (k)
+
+statement ok
+INSERT INTO limited SELECT i, md5(i::VARCHAR) FROM range(30, 36) r(i)
+
+statement ok
+INSERT INTO limited SELECT i, md5(i::VARCHAR) FROM range(0, 5) r(i)
+
+statement ok
+INSERT INTO limited SELECT 10 + i % 11, md5(i::VARCHAR) FROM range(0, 2000) r(i)
+
+statement ok
+INSERT INTO limited SELECT i, md5(i::VARCHAR) FROM range(36, 41) r(i)
+
+statement ok
+INSERT INTO limited SELECT i, md5(i::VARCHAR) FROM range(5, 10) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'limited', max_compacted_files => 1)
+
+query III
+SELECT min(k), max(k), count(*) FROM limited GROUP BY filename ORDER BY ALL
+----
+0	9	10
+10	20	2000
+30	35	6
+36	40	5
+
+# files that hold no statistics for the key, written before the key column was added, can hold any key: they are
+# merged with each other but not with the other files, and do not make those merge over the file between them
+statement ok
+CREATE TABLE added(k BIGINT, v VARCHAR)
+
+statement ok
+INSERT INTO added SELECT i, md5(i::VARCHAR) FROM range(0, 5) r(i)
+
+statement ok
+INSERT INTO added SELECT i, md5(i::VARCHAR) FROM range(5, 10) r(i)
+
+statement ok
+ALTER TABLE added ADD COLUMN w BIGINT
+
+statement ok
+ALTER TABLE added SET SORTED BY (w)
+
+statement ok
+INSERT INTO added SELECT i, md5(i::VARCHAR), i FROM range(0, 10) r(i)
+
+statement ok
+INSERT INTO added SELECT i, md5(i::VARCHAR), 10 + i % 11 FROM range(0, 2000) r(i)
+
+statement ok
+INSERT INTO added SELECT i, md5(i::VARCHAR), i FROM range(21, 31) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'added')
+
+query III
+SELECT min(w), max(w), count(*) FROM added GROUP BY filename ORDER BY ALL
+----
+0	9	10
+10	20	2000
+21	30	10
+NULL	NULL	10
+
+# the files of another partition do not lie between
+statement ok
+CREATE TABLE parts(p INTEGER, k BIGINT, v VARCHAR)
+
+statement ok
+ALTER TABLE parts SET PARTITIONED BY (p)
+
+statement ok
+ALTER TABLE parts SET SORTED BY (k)
+
+statement ok
+INSERT INTO parts SELECT 1, i, md5(i::VARCHAR) FROM range(0, 10) r(i)
+
+statement ok
+INSERT INTO parts SELECT 2, i, md5(i::VARCHAR) FROM range(10, 20) r(i)
+
+statement ok
+INSERT INTO parts SELECT 1, i, md5(i::VARCHAR) FROM range(20, 30) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'parts')
+
+query IIII
+SELECT p, min(k), max(k), count(*) FROM parts GROUP BY p, filename ORDER BY ALL
+----
+1	0	29	20
+2	10	19	10
+
+# year(ts) bounds a file by the UTC year of the minimum and maximum of ts, and the key after it is bounded while
+# the year is the same in the whole file
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+CREATE TABLE years(ts TIMESTAMPTZ, i INTEGER, v VARCHAR)
+
+statement ok
+ALTER TABLE years SET SORTED BY (year(ts), i)
+
+statement ok
+INSERT INTO years SELECT TIMESTAMPTZ '2024-06-01 00:00:00+00', 5, md5(i::VARCHAR) FROM range(0, 10) r(i)
+
+statement ok
+INSERT INTO years SELECT TIMESTAMPTZ '2024-03-01 00:00:00+00' + i * INTERVAL 1 MINUTE, 7 + i % 3, md5(i::VARCHAR) FROM range(0, 2000) r(i)
+
+# 2025 in UTC, but still 2024 in New York, where it would sort before the other files
+statement ok
+INSERT INTO years SELECT TIMESTAMPTZ '2025-01-01 03:00:00+00', 1, md5(i::VARCHAR) FROM range(0, 10) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'years')
+
+query III
+SELECT min(i), max(i), count(*) FROM years GROUP BY filename ORDER BY ALL
+----
+1	1	10
+5	5	10
+7	9	2000
+
+statement ok
+RESET TimeZone
+
+# epoch_day(ts) bounds a file by the days of its timestamps: the large file lies between the others in the second key
+# of their day, though its timestamps are later than theirs
+statement ok
+CREATE TABLE days(ts TIMESTAMP, i INTEGER, v VARCHAR)
+
+statement ok
+ALTER TABLE days SET SORTED BY (epoch_day(ts), i)
+
+statement ok
+INSERT INTO days SELECT TIMESTAMP '2024-01-01 10:00:00', 1, md5(i::VARCHAR) FROM range(0, 10) r(i)
+
+statement ok
+INSERT INTO days SELECT TIMESTAMP '2024-01-01 20:00:00' + i * INTERVAL 1 SECOND, 2 + i % 4, md5(i::VARCHAR) FROM range(0, 2000) r(i)
+
+statement ok
+INSERT INTO days SELECT TIMESTAMP '2024-01-01 11:00:00', 9, md5(i::VARCHAR) FROM range(0, 10) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'days')
+
+query III
+SELECT min(i), max(i), count(*) FROM days GROUP BY filename ORDER BY ALL
+----
+1	1	10
+2	5	2000
+9	9	10
+
+# a leading month or bucket key, or any expression, bounds no file, so the files merge as they did before
+foreach key month(ts) bucket(4,k) k+1
+
+statement ok
+CREATE OR REPLACE TABLE no_prefix(k BIGINT, ts TIMESTAMP, v VARCHAR)
+
+statement ok
+ALTER TABLE no_prefix SET SORTED BY ({key})
+
+statement ok
+INSERT INTO no_prefix SELECT i, TIMESTAMP '2024-01-01', md5(i::VARCHAR) FROM range(0, 10) r(i)
+
+statement ok
+INSERT INTO no_prefix SELECT 10 + i % 10, TIMESTAMP '2024-02-01', md5(i::VARCHAR) FROM range(0, 2000) r(i)
+
+statement ok
+INSERT INTO no_prefix SELECT i, TIMESTAMP '2024-03-01', md5(i::VARCHAR) FROM range(20, 30) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'no_prefix')
+
+query III
+SELECT min(k), max(k), count(*) FROM no_prefix GROUP BY filename ORDER BY ALL
+----
+0	29	20
+10	19	2000
+
+endloop
+
+# a descending key packs the files from the largest key down
+statement ok
+CREATE TABLE descending(k BIGINT, v VARCHAR)
+
+statement ok
+ALTER TABLE descending SET SORTED BY (k DESC)
+
+statement ok
+INSERT INTO descending SELECT i, md5(i::VARCHAR) FROM range(0, 100) r(i)
+
+statement ok
+INSERT INTO descending SELECT i, md5(i::VARCHAR) FROM range(100, 200) r(i)
+
+statement ok
+INSERT INTO descending SELECT i, md5(i::VARCHAR) FROM range(200, 300) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'descending')
+
+query II
+SELECT min(k), max(k) FROM descending GROUP BY filename ORDER BY ALL
+----
+0	99
+100	299
+
+# with NULLS FIRST a file of only NULLs sorts before the smallest key, so nothing lies between it and that file
+statement ok
+CREATE TABLE nulls_first(k BIGINT, v VARCHAR)
+
+statement ok
+ALTER TABLE nulls_first SET SORTED BY (k NULLS FIRST)
+
+statement ok
+INSERT INTO nulls_first SELECT i, md5(i::VARCHAR) FROM range(0, 10) r(i)
+
+statement ok
+INSERT INTO nulls_first SELECT 10 + i % 11, md5(i::VARCHAR) FROM range(0, 2000) r(i)
+
+statement ok
+INSERT INTO nulls_first SELECT NULL, md5(i::VARCHAR) FROM range(0, 10) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'nulls_first')
+
+query III
+SELECT min(k), max(k), count(*) FROM nulls_first GROUP BY filename ORDER BY ALL
+----
+0	9	20
+10	20	2000
+
+# NaN is not part of the maximum of a file but sorts after every other value, so the first file reaches past the
+# large one already
+statement ok
+CREATE TABLE floats(d DOUBLE, v VARCHAR)
+
+statement ok
+ALTER TABLE floats SET SORTED BY (d)
+
+statement ok
+INSERT INTO floats SELECT CASE WHEN i = 0 THEN 'nan'::DOUBLE ELSE i END, md5(i::VARCHAR) FROM range(0, 3) r(i)
+
+statement ok
+INSERT INTO floats SELECT 3 + i % 2, md5(i::VARCHAR) FROM range(0, 2000) r(i)
+
+statement ok
+INSERT INTO floats SELECT 5 + i, md5(i::VARCHAR) FROM range(0, 2) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'floats')
+
+query II
+SELECT min(d), count(*) FROM floats GROUP BY filename ORDER BY ALL
+----
+1.0	5
+3.0	2000
+
+# the statistics of long strings are truncated, the maximum rounded up, and still bound the file: the strings of the
+# large file sort before those of the first one
+statement ok
+CREATE TABLE long_strings(s VARCHAR, v VARCHAR)
+
+statement ok
+ALTER TABLE long_strings SET SORTED BY (s)
+
+statement ok
+INSERT INTO long_strings SELECT repeat('x', 20000) || i, md5(i::VARCHAR) FROM range(0, 3) r(i)
+
+statement ok
+INSERT INTO long_strings SELECT repeat('x', 300), md5(i::VARCHAR) FROM range(0, 2000) r(i)
+
+statement ok
+INSERT INTO long_strings SELECT 'y' || i, md5(i::VARCHAR) FROM range(0, 3) r(i)
+
+query II
+SELECT bool_and(NOT max_is_exact), max(length(max_value)) < 20000 FROM __ducklake_metadata_dl.ducklake_file_column_stats WHERE min_value LIKE 'xxx%' AND length(min_value) < 300
+----
+true	true
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'long_strings')
+
+query II
+SELECT min(length(s)), count(*) FROM long_strings GROUP BY filename ORDER BY ALL
+----
+2	6
+300	2000
+
+# a string key sorts in binary order whatever the default collation, as the bounds of the files are: C lies between
+# B and a
+statement ok
+SET default_collation = 'nocase'
+
+statement ok
+CREATE TABLE strings(s VARCHAR, v VARCHAR)
+
+statement ok
+ALTER TABLE strings SET SORTED BY (s)
+
+statement ok
+INSERT INTO strings SELECT 'B', md5(i::VARCHAR) FROM range(0, 10) r(i)
+
+statement ok
+INSERT INTO strings SELECT 'C', md5(i::VARCHAR) FROM range(0, 2000) r(i)
+
+statement ok
+INSERT INTO strings SELECT 'a', md5(i::VARCHAR) FROM range(0, 10) r(i)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'strings')
+
+statement ok
+RESET default_collation
+
+query TI
+SELECT min(s), count(*) FROM strings GROUP BY filename ORDER BY ALL
+----
+B	10
+C	2000
+a	10
+
+# and a column cannot have a collation of its own
+statement error
+CREATE TABLE collated(s VARCHAR COLLATE nocase)
+----
+Collations are not supported in DuckLake storage

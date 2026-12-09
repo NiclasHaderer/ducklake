@@ -569,6 +569,11 @@ public:
 	//! The net row count of the data files that were committed before the snapshot's next file id
 	virtual idx_t GetNetDataFileRowCount(TableIndex table_id, DuckLakeSnapshot snapshot);
 	virtual optional_idx GetNetDataFileRowCountForStats(TableIndex table_id, DuckLakeSnapshot snapshot);
+	//! The statistics of the columns, one entry per requested column in the order of column_ids, of every live file of
+	//! the table that is in the partition of one of partition_files, by that file
+	map<DataFileIndex, map<DataFileIndex, vector<DuckLakeFileKeyStats>>>
+	GetPartitionFileKeyStats(TableIndex table_id, const vector<FieldIndex> &column_ids,
+	                         const set<DataFileIndex> &partition_files);
 	virtual idx_t GetNetInlinedRowCount(const Identifier &inlined_table_name, DuckLakeSnapshot snapshot);
 	//! The number of rows of a table, in data files and inlined, or invalid if it cannot be computed exactly
 	virtual optional_idx GetNetRowCount(DuckLakeTableEntry &table, DuckLakeSnapshot snapshot);

@@ -1,0 +1,91 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB
+//
+// functions/ducklake_sort_layout.hpp
+//
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "common/index.hpp"
+#include "duckdb/common/common.hpp"
+#include "duckdb/common/map.hpp"
+#include "duckdb/common/set.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/function/create_sort_key.hpp"
+#include "storage/ducklake_partition_data.hpp"
+
+namespace duckdb {
+class ClientContext;
+class DuckLakeMetadataManager;
+class DuckLakeTableEntry;
+
+struct DuckLakeSortPrefixKey {
+	DuckLakePartitionField key;
+	LogicalType column_type;
+	//! The type of the key, in which its bounds are compared
+	LogicalType type;
+	OrderModifiers order;
+};
+
+//! The leading run of the sort keys whose bounds in a file follow from the min/max statistics of their column: a
+//! column whose statistics are in sort order, by itself or under a transform that keeps the order of its values
+//! (year, epoch_*). When any field of the sort, at any position, is an SQL expression rather than a column or a
+//! partition transform of one, the prefix is empty, even if the fields before it are keys.
+vector<DuckLakeSortPrefixKey> GetSortKeyPrefix(DuckLakeTableEntry &table);
+
+//! The bounds of the sort key prefix of one file. Both tuples are in sort order: lower sorts first, and a NULL value is
+//! the position of the NULL values of its key. Key i + 1 is only part of a tuple when key i has a single value in the
+//! file, so a tuple that ends early bounds all later keys. Empty tuples mean that the file can hold any key
+struct DuckLakeFileKeyRange {
+	vector<Value> lower;
+	vector<Value> upper;
+};
+
+using file_key_ranges_t = map<DataFileIndex, DuckLakeFileKeyRange>;
+
+//! The key ranges of every live file of the table, candidate for compaction or not, that is in the partition of one
+//! of partition_files, by that file
+map<DataFileIndex, file_key_ranges_t>
+GetPartitionKeyRanges(ClientContext &context, DuckLakeMetadataManager &metadata_manager, TableIndex table_id,
+                      const vector<DuckLakeSortPrefixKey> &sort_prefix, const set<DataFileIndex> &partition_files);
+
+//! A candidate file of a merge, as the planning of the merge sees it
+struct DuckLakeMergeFile {
+	DataFileIndex id;
+	//! The size that the file adds to the file it is merged into
+	idx_t size;
+};
+
+//! Candidate files of one group that are merged into one file
+struct DuckLakeMergePack {
+	vector<idx_t> files;
+	//! Whether the files are rewritten under the latest schema
+	bool bind_to_latest;
+};
+
+//! The candidate files of one schema group of a partition
+struct DuckLakeMergeGroup {
+	vector<idx_t> files;
+	bool bind_to_latest;
+	//! The partition of the group, an index into the live ranges of the partitions
+	idx_t partition;
+};
+
+//! Splits a run of files into the packs that are merged into one file each, adding files to a pack while its size
+//! gets closer to the target file size
+vector<vector<idx_t>> PackToTargetSize(const vector<DuckLakeMergeFile> &files, const vector<idx_t> &run,
+                                       idx_t target_file_size);
+//! Plans the merges of a table with a sort key prefix: packs the candidate files of each group, in the order of their
+//! key ranges, into files of about the target size. A pack only holds the keys that its own files can hold, and keys
+//! between them that no live file outside the group can hold, so a merged file never overlaps a live file that none
+//! of its own files overlaps. The files that can hold any key are packed among themselves. files are indexed by the
+//! file indexes of the groups. partition_ranges holds the key ranges of all live files of each partition of a group of
+//! more than one file
+vector<DuckLakeMergePack> PlanMergePacks(const vector<DuckLakeSortPrefixKey> &sort_prefix,
+                                         const vector<DuckLakeMergeFile> &files,
+                                         const vector<DuckLakeMergeGroup> &groups,
+                                         const vector<file_key_ranges_t> &partition_ranges, idx_t target_file_size);
+
+} // namespace duckdb

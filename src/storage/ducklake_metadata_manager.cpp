@@ -5646,6 +5646,74 @@ ORDER BY data.begin_snapshot ASC, data.row_id_start ASC, data.data_file_id ASC, 
 	return files;
 }
 
+map<DataFileIndex, map<DataFileIndex, vector<DuckLakeFileKeyStats>>>
+DuckLakeMetadataManager::GetPartitionFileKeyStats(TableIndex table_id, const vector<FieldIndex> &column_ids,
+                                                  const set<DataFileIndex> &partition_files) {
+	D_ASSERT(transaction.GetCatalog().SupportsV1_1Metadata());
+	map<DataFileIndex, map<DataFileIndex, vector<DuckLakeFileKeyStats>>> bounds;
+	if (column_ids.empty() || partition_files.empty()) {
+		return bounds;
+	}
+	// Two files are in one partition when they have the same partition id and the same partition values. The files
+	// are matched on both with an equi-join, so the query stays linear in the files of the table.
+	auto result = Query(transaction.GetSnapshot(),
+	                    StringUtil::Format(R"(
+WITH file_partition AS (
+	SELECT data_file_id, partition_id, end_snapshot, partition_values
+	FROM %s data_file
+	LEFT JOIN (
+		SELECT data_file_id, LIST({'key': partition_key_index, 'value': partition_value} ORDER BY partition_key_index) AS partition_values
+		FROM {METADATA_CATALOG}.ducklake_file_partition_value
+		WHERE table_id = %d
+		GROUP BY data_file_id) USING (data_file_id))
+SELECT partition_file.data_file_id, data.data_file_id, stats.column_id, stats.min_value, stats.max_value,
+	stats.null_count, stats.value_count, stats.contains_nan, stats.min_is_exact, stats.max_is_exact
+FROM file_partition partition_file
+JOIN file_partition data
+	ON data.partition_id IS NOT DISTINCT FROM partition_file.partition_id
+	AND data.partition_values IS NOT DISTINCT FROM partition_file.partition_values
+LEFT JOIN {METADATA_CATALOG}.ducklake_file_column_stats stats
+	ON stats.data_file_id = data.data_file_id AND stats.table_id = %d AND stats.column_id IN (%s)
+WHERE partition_file.data_file_id IN (%s) AND data.end_snapshot IS NULL)",
+	                                       DataFiles(table_id), table_id.index, table_id.index,
+	                                       GenerateIDList(column_ids), GenerateIDList(partition_files)));
+	result->ThrowIfError("Failed to get the file statistics of the partitions of a table from DuckLake: ");
+	for (auto &row : *result) {
+		auto &partition_bounds = bounds[DataFileIndex(row.GetValue<idx_t>(0))];
+		auto &file_stats = partition_bounds
+		                       .emplace(DataFileIndex(row.GetValue<idx_t>(1)),
+		                                vector<DuckLakeFileKeyStats>(column_ids.size()))
+		                       .first->second;
+		if (row.IsNull(2)) {
+			continue;
+		}
+		DuckLakeFileKeyStats stats;
+		stats.has_stats = !row.IsNull(5);
+		stats.has_min_max = !row.IsNull(3) && !row.IsNull(4);
+		if (stats.has_min_max) {
+			stats.min = row.GetValue<string>(3);
+			stats.max = row.GetValue<string>(4);
+		}
+		if (stats.has_stats) {
+			stats.null_count = row.GetValue<idx_t>(5);
+		}
+		if (!row.IsNull(6)) {
+			stats.value_count = row.GetValue<idx_t>(6);
+		}
+		stats.can_contain_nan = row.IsNull(7) || row.GetValue<bool>(7);
+		stats.min_is_exact = !row.IsNull(8) && row.GetValue<bool>(8);
+		stats.max_is_exact = !row.IsNull(9) && row.GetValue<bool>(9);
+		// a column can be requested more than once
+		auto column_id = row.GetValue<idx_t>(2);
+		for (idx_t i = 0; i < column_ids.size(); i++) {
+			if (column_ids[i].index == column_id) {
+				file_stats[i] = stats;
+			}
+		}
+	}
+	return bounds;
+}
+
 //! Ends the live rows of a table that keeps its ranges inline
 template <class T>
 static string FlushDrop(const string &metadata_table_name, const string &id_name, const set<T> &dropped_entries) {
