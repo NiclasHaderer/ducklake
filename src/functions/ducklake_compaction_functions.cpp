@@ -316,8 +316,15 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 	auto snapshot = transaction.GetSnapshot();
 
 	idx_t target_file_size = catalog.GetTargetFileSize(context, table);
+	vector<DuckLakeSortPrefixKey> sort_prefix;
+	if (type == CompactionType::MERGE_ADJACENT_TABLES && catalog.SupportsDataFileOrder()) {
+		sort_prefix = GetSortKeyPrefix(table);
+	}
+	// a table that cannot be sorted across its files is merged as without the option
+	bool global_sort = options.global_sort && !sort_prefix.empty();
 
 	DuckLakeFileSizeOptions filter_options(options, target_file_size);
+	filter_options.global_sort = global_sort;
 	// FIXME: pass in the sort_data so that list of files is approximately sorted in the same way
 	// (sorted by the min/max metadata)
 	auto files = metadata_manager.GetFilesForCompaction(table, type, delete_threshold, snapshot, filter_options);
@@ -372,9 +379,11 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 	map<idx_t, compaction_map_t<vector<idx_t>>> candidates;
 	for (idx_t file_idx = 0; file_idx < files.size(); file_idx++) {
 		auto &candidate = files[file_idx];
-		if (candidate.file.data.file_size_bytes >= target_file_size && type != CompactionType::REWRITE_DELETES) {
+		if (candidate.file.data.file_size_bytes >= target_file_size && type != CompactionType::REWRITE_DELETES &&
+		    !global_sort) {
 			// this file by itself exceeds the threshold - skip merging
-			// (does not apply to REWRITE_DELETES - delete files must be rewritten regardless of data file size)
+			// (does not apply to REWRITE_DELETES - delete files must be rewritten regardless of data file size - nor
+			// to a global sort, which rewrites a big file that is not sorted or overlaps others)
 			continue;
 		}
 		if (((!candidate.delete_files.empty() || candidate.has_inlined_deletions) &&
@@ -412,6 +421,14 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 		}
 		merge_files.push_back({candidate.file.id, file_size});
 	}
+	set<DataFileIndex> candidate_ids;
+	for (auto &version : candidates) {
+		for (auto &entry : version.second) {
+			for (auto file_idx : entry.second) {
+				candidate_ids.insert(merge_files[file_idx].id);
+			}
+		}
+	}
 	uint64_t compacted_files = 0;
 	for (auto &version : candidates) {
 		// the files of a schema version are rewritten under its table entry, sorted by its sort with its key prefix
@@ -421,6 +438,7 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 		if (type == CompactionType::MERGE_ADJACENT_TABLES && catalog.SupportsDataFileOrder()) {
 			version_prefix = GetSortKeyPrefix(version_table);
 		}
+		const bool version_global_sort = global_sort && !version_prefix.empty();
 		vector<DuckLakeMergePack> packs;
 		if (version_prefix.empty()) {
 			for (auto &entry : version.second) {
@@ -439,11 +457,11 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 				groups.push_back({std::move(entry.second), bind_to_latest, partition_idx});
 			}
 			// The planning takes the key ranges of all live files of the partitions that have something to merge, one
-			// file of each stands for its partition.
+			// file of each stands for its partition. A global sort also rewrites a single file that is not sorted.
 			map<idx_t, DataFileIndex> partition_files;
 			set<DataFileIndex> partition_file_ids;
 			for (auto &group : groups) {
-				if (group.files.size() > 1 &&
+				if ((group.files.size() > 1 || version_global_sort) &&
 				    partition_files.emplace(group.partition, merge_files[group.files[0]].id).second) {
 					partition_file_ids.insert(merge_files[group.files[0]].id);
 				}
@@ -454,14 +472,26 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 			for (auto &entry : partition_files) {
 				partition_ranges[entry.first] = std::move(live_ranges[entry.second]);
 			}
-			packs = PlanMergePacks(version_prefix, merge_files, groups, partition_ranges, target_file_size);
+			if (!version_global_sort) {
+				packs = PlanMergePacks(version_prefix, merge_files, groups, partition_ranges, target_file_size);
+			} else {
+				auto &sort = *version_table.GetSortData();
+				bool full_ties = sort.fields.size() == version_prefix.size();
+				for (auto &group : groups) {
+					for (auto &files_to_sort : PlanGlobalSort(
+					         version_prefix, full_ties, sort.WrittenSortId().GetIndex(), merge_files, group.files,
+					         partition_ranges[group.partition], candidate_ids, target_file_size)) {
+						packs.push_back({std::move(files_to_sort), bind_to_latest});
+					}
+				}
+			}
 		}
 
 		// we have gathered all the candidate files per compaction group
 		// iterate over them to generate actual compaction commands
 		for (auto &pack : packs) {
-			if (type == CompactionType::MERGE_ADJACENT_TABLES && pack.files.size() <= 1) {
-				// If we only have one file to merge, we have nothing to compact
+			if (type == CompactionType::MERGE_ADJACENT_TABLES && pack.files.size() <= 1 && !version_global_sort) {
+				// If we only have one file to merge, we have nothing to compact, unless a global sort rewrites it
 				continue;
 			}
 			// The order of the keys decides which files are merged together, but a merge reads its files in the order
@@ -472,7 +502,8 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 			for (auto file_idx : pack.files) {
 				compaction_files.push_back(std::move(files[file_idx]));
 			}
-			auto command = GenerateCompactionCommand(std::move(compaction_files), pack.bind_to_latest);
+			auto command =
+			    GenerateCompactionCommand(std::move(compaction_files), pack.bind_to_latest, version_global_sort);
 			if (command) {
 				compactions.push_back(std::move(command));
 			}
@@ -684,7 +715,7 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::PlanRewriteScan(
 
 unique_ptr<LogicalOperator>
 DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry> source_files,
-                                             bool bind_to_latest_schema) {
+                                             bool bind_to_latest_schema, bool global_sort) {
 	auto &table =
 	    GetVersionTable(bind_to_latest_schema ? optional_idx() : optional_idx(source_files[0].schema_version));
 
@@ -796,9 +827,13 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 		// InsertSort returns root if the sort isn't in DuckDB dialect.
 		sort_applied = root.get() != unsorted_root;
 	}
+	if (global_sort && !sort_applied) {
+		throw InternalException("DuckLakeCompactor: a global sort could not evaluate its sort keys on the files");
+	}
 
-	// adjacent files are merged into one file that starts at the first file's row_id_start
-	bool merge_in_order = type == CompactionType::MERGE_ADJACENT_TABLES && files_are_adjacent;
+	// adjacent files are merged into one file that starts at the first file's row_id_start, a global sort writes files
+	// of the target size
+	bool merge_in_order = type == CompactionType::MERGE_ADJACENT_TABLES && files_are_adjacent && !global_sort;
 	copy->table_index = binder.GenerateTableIndex();
 	if (!merge_in_order) {
 		copy->preserve_order = PreserveOrderType::DONT_PRESERVE_ORDER;
@@ -983,7 +1018,16 @@ static unique_ptr<LogicalOperator> BindCompaction(ClientContext &context, TableF
 		ducklake_catalog.ThrowUnsupportedOnBranch("compacting files");
 	}
 	auto &transaction = DuckLakeTransaction::Get(context, ducklake_catalog);
+	bool global_sort = false;
+	Value global_sort_value;
+	if (DuckLakeTableFunctionUtil::TryGetNonNullOption(input, "global_sort", "boolean", global_sort_value)) {
+		global_sort = BooleanValue::Get(global_sort_value);
+	}
 	if (ducklake_catalog.IsREST()) {
+		if (global_sort) {
+			throw BinderException("The global_sort option is not supported by a REST catalog yet; merge the files "
+			                      "without it");
+		}
 		auto kind = type == CompactionType::MERGE_ADJACENT_TABLES ? RESTCompactionKind::MERGE_ADJACENT
 		                                                          : RESTCompactionKind::REWRITE_DELETES;
 		return BindRESTCompaction(input, bind_index, ducklake_catalog, kind, return_names,
@@ -1010,11 +1054,23 @@ static unique_ptr<LogicalOperator> BindCompaction(ClientContext &context, TableF
 		throw BinderException("The newer_than option must be less than older_than.");
 	}
 
+	merge_options.global_sort = global_sort;
+	if (merge_options.global_sort && !ducklake_catalog.SupportsDataFileOrder()) {
+		throw BinderException(
+		    "The global_sort option needs a DuckLake 2.0 catalog, which records how each data file is "
+		    "sorted; attach the catalog with AUTOMATIC_MIGRATION TRUE to migrate it");
+	}
+
 	auto schema = DuckLakeTableFunctionUtil::GetStringOption(input, "schema");
 	vector<reference<DuckLakeTableEntry>> tables;
 	if (input.inputs.size() == 2) {
 		auto table = DuckLakeTableFunctionUtil::GetTableName(input.inputs[1]);
-		tables.push_back(DuckLakeBaseMetadataFunction::GetTableEntry(context, ducklake_catalog, schema, table));
+		auto &table_entry = DuckLakeBaseMetadataFunction::GetTableEntry(context, ducklake_catalog, schema, table);
+		if (merge_options.global_sort && GetSortKeyPrefix(table_entry).empty()) {
+			throw BinderException("Cannot sort table %s across its files: %s", SQLIdentifier(table_entry.name),
+			                      GetSortKeyPrefixError(table_entry));
+		}
+		tables.push_back(table_entry);
 	} else {
 		tables = DuckLakeBaseMetadataFunction::GetTablesInScope(context, ducklake_catalog, schema, string());
 	}
@@ -1085,7 +1141,8 @@ TableFunctionSet DuckLakeMergeAdjacentFilesFunction::GetFunctions() {
 		    .Add("max_file_size", LogicalType::BIGINT)
 		    .Add("max_compacted_files", LogicalType::BIGINT)
 		    .Add("newer_than", LogicalType::TIMESTAMP_TZ)
-		    .Add("older_than", LogicalType::TIMESTAMP_TZ);
+		    .Add("older_than", LogicalType::TIMESTAMP_TZ)
+		    .Add("global_sort", LogicalType::BOOLEAN);
 	});
 }
 

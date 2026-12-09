@@ -496,6 +496,10 @@ query IIII
 CALL ducklake_merge_adjacent_files('lake', 'after')
 ----
 
+query IIII
+CALL ducklake_merge_adjacent_files('lake', 'after', global_sort => true)
+----
+
 # the files of an older schema version are sorted by its stable sort, the last one of that version, and record its id,
 # also once the snapshots of the version expired
 statement ok
