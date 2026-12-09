@@ -28,6 +28,7 @@
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "storage/ducklake_partition_data.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
@@ -2631,15 +2632,23 @@ ORDER BY expr.sort_id, expr.sort_key_index)",
 		if (parsed.size() != 1) {
 			continue;
 		}
-		auto key = DuckLakeTableEntry::GetSortKey(
-		    &context, *parsed[0], [&](const Identifier &name) -> optional<pair<FieldIndex, LogicalType>> {
-			    for (auto &column : sort_expression.columns) {
-				    if (std::get<1>(column) == name) {
-					    return make_pair(std::get<0>(column), std::get<2>(column));
-				    }
-			    }
-			    return nullopt;
-		    });
+		auto find_column = [&](const Identifier &name) -> optional<pair<FieldIndex, LogicalType>> {
+			for (auto &column : sort_expression.columns) {
+				if (std::get<1>(column) == name) {
+					return make_pair(std::get<0>(column), std::get<2>(column));
+				}
+			}
+			return nullopt;
+		};
+		if (parsed[0]->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			// Whether a list or map column is a key depends on its elements, which are not read here, so it stays
+			// an expression. Setting the sort again makes it a key.
+			auto column = find_column(parsed[0]->Cast<ColumnRefExpression>().GetColumnName());
+			if (column && column->second.IsNested()) {
+				continue;
+			}
+		}
+		auto key = DuckLakeTableEntry::GetSortKey(&context, *parsed[0], find_column);
 		if (!key) {
 			continue;
 		}

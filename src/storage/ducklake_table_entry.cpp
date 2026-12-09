@@ -1339,11 +1339,24 @@ static bool RejectsPartitionKey(std::exception &ex) {
 //! Whether a column of the type can be a sort key by itself. A key sorts by the stored value, while ORDER BY wraps
 //! TIMETZ and INTERVAL (and VARIANT, which is nested) in a comparison function (CollationBinding), so files sorted by
 //! the key would not be in the SQL order of the column. That binding cannot be asked instead, because for VARCHAR it
-//! applies the session default_collation, which keys ignore on purpose. Nested types are excluded even without such a
-//! child: dropping or adding a struct field keeps the field id but changes the order, so files written before would
-//! wrongly share the spec. A bucket key on these types stays a key, because its hash does not depend on the order.
+//! applies the session default_collation, which keys ignore on purpose. A list or map is a key when its elements are:
+//! it has no fields, so its order never changes once a file is written. A struct never is: dropping or adding a
+//! field keeps the field id but changes the order, so files written before would wrongly share the spec. A bucket key
+//! on these types stays a key, because its hash does not depend on the order. An untyped NULL element can still be
+//! retyped to TIMETZ or INTERVAL.
 static bool IsColumnKeyType(const LogicalType &type) {
-	return !type.IsNested() && type.id() != LogicalTypeId::TIME_TZ && type.id() != LogicalTypeId::INTERVAL;
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return IsColumnKeyType(ListType::GetChildType(type));
+	case LogicalTypeId::MAP:
+		return IsColumnKeyType(MapType::KeyType(type)) && IsColumnKeyType(MapType::ValueType(type));
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::INTERVAL:
+	case LogicalTypeId::SQLNULL:
+		return false;
+	default:
+		return !type.IsNested();
+	}
 }
 
 optional<DuckLakePartitionField> DuckLakeTableEntry::GetSortKey(
