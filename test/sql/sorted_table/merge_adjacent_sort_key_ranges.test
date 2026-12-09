@@ -313,6 +313,24 @@ SELECT min(k), max(k), count(*) FROM no_prefix GROUP BY filename ORDER BY ALL
 
 endloop
 
+# the file statistics of a HUGEINT key hold its bounds beyond 64 bits, so its files are packed by their key ranges too:
+# the merge does not grow over the live file that is too large to merge
+statement ok
+CREATE TABLE huge(h HUGEINT, v VARCHAR);
+ALTER TABLE huge SET SORTED BY (h);
+INSERT INTO huge SELECT -18446744073709551616 + i, md5(i::VARCHAR) FROM range(0, 11) r(i);
+INSERT INTO huge SELECT -18446744073709551611 + i % 21, md5(i::VARCHAR) FROM range(0, 2000) r(i);
+INSERT INTO huge SELECT 18446744073709551646 + i, md5(i::VARCHAR) FROM range(0, 6) r(i);
+INSERT INTO huge SELECT 18446744073709551652 + i, md5(i::VARCHAR) FROM range(0, 5) r(i);
+CALL ducklake_merge_adjacent_files('dl', 'huge');
+
+query III
+SELECT min(h), max(h), count(*) FROM huge GROUP BY filename ORDER BY ALL
+----
+-18446744073709551616	-18446744073709551606	11
+-18446744073709551611	-18446744073709551591	2000
+18446744073709551646	18446744073709551656	11
+
 # a descending key packs the files from the largest key down
 statement ok
 CREATE TABLE descending(k BIGINT, v VARCHAR)

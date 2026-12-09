@@ -92,9 +92,13 @@ public:
 	                  Binder &binder, TableIndex table_id, CompactionType type, uint64_t max_files,
 	                  DuckLakeMergeAdjacentOptions options, double delete_threshold);
 	void GenerateCompactions(DuckLakeTableEntry &table, vector<unique_ptr<LogicalOperator>> &compactions);
+	//! A global sort writes sorted files of the target size, and plans nothing when the sort cannot be evaluated on
+	//! the files
 	unique_ptr<LogicalOperator> GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry> source_files,
-	                                                      bool bind_to_latest_schema = false);
-	//! Sort the scan of a schema version of the table by the sort of its latest version
+	                                                      bool bind_to_latest_schema, bool global_sort);
+	//! Sort the scan of a schema version of the table by the sort of its latest version. The scan is returned as it
+	//! is when no field of the sort is in the DuckDB dialect, or when the sort cannot be evaluated on the columns of
+	//! that version: a correlated subquery, or a column that holds a struct and changed since
 	static unique_ptr<LogicalOperator> InsertSort(Binder &binder, unique_ptr<LogicalOperator> &plan,
 	                                              DuckLakeTableEntry &table, const DuckLakeTableEntry &latest_table,
 	                                              optional_ptr<DuckLakeSort> sort_data);

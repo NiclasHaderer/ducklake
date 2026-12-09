@@ -1251,7 +1251,9 @@ CompactionInformation DuckLakeTransactionState::GetCompactionChanges(DuckLakeCom
 					}
 					// use the first source file's begin_snapshot for proper time travel support
 					output_begin_snapshot = first_begin_snapshot;
-					if (compaction.source_files.size() > 1) {
+					// a single file that is rewritten keeps the snapshots of its rows when it holds rows of several
+					if (compaction.source_files.size() > 1 ||
+					    merged_max_partial_snapshot.GetIndex() != output_begin_snapshot) {
 						output_max_partial_snapshot = merged_max_partial_snapshot;
 					}
 					break;
