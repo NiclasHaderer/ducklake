@@ -22,6 +22,7 @@
 #include "fmt/format.h"
 
 #include "functions/ducklake_compaction_functions.hpp"
+#include "functions/ducklake_sort_layout.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
@@ -373,8 +374,9 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 		return schema_version != latest_schema_version && get_version_changes(schema_version).timestamps_retyped;
 	};
 
-	// iterate over the files and split into separate compaction groups
-	compaction_map_t<vector<idx_t>> candidates;
+	// iterate over the files and split into separate compaction groups, by the schema version they are kept in (invalid
+	// for the latest)
+	map<idx_t, compaction_map_t<vector<idx_t>>> candidates;
 	for (idx_t file_idx = 0; file_idx < files.size(); file_idx++) {
 		auto &candidate = files[file_idx];
 		if (candidate.file.data.file_size_bytes >= target_file_size && type != CompactionType::REWRITE_DELETES) {
@@ -404,65 +406,87 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 		group.partition_id = candidate.file.partition_id;
 		group.partition_values = candidate.file.partition_values;
 
-		candidates[group].push_back(file_idx);
+		auto version = group.schema_version.IsValid() ? group.schema_version.GetIndex() : DConstants::INVALID_INDEX;
+		candidates[version][group].push_back(file_idx);
 	}
 
-	// we have gathered all the candidate files per compaction group
-	// iterate over them to generate actual compaction commands
-	uint64_t compacted_files = 0;
-	for (auto &entry : candidates) {
-		auto &candidate_list = entry.second;
-		if (type == CompactionType::MERGE_ADJACENT_TABLES && candidate_list.size() <= 1) {
-			// we need at least 2 files to consider a merge
-			continue;
+	vector<DuckLakeMergeFile> merge_files;
+	for (auto &candidate : files) {
+		idx_t file_size = candidate.file.data.file_size_bytes;
+		if (type == CompactionType::REWRITE_DELETES) {
+			// estimate size of remaining rows
+			file_size *= (1 - candidate.delete_ratio);
 		}
-		// groups with an unset schema_version contain files that must be rewritten under the latest schema
-		const bool bind_to_latest = !entry.first.schema_version.IsValid();
-		for (idx_t start_idx = 0; start_idx < candidate_list.size(); start_idx++) {
-			// check if we can merge this file with subsequent files
-			idx_t current_file_size = 0;
-			idx_t compaction_idx;
-			for (compaction_idx = start_idx; compaction_idx < candidate_list.size(); compaction_idx++) {
-				auto candidate_idx = candidate_list[compaction_idx];
-				auto &candidate = files[candidate_idx];
-				idx_t file_size = candidate.file.data.file_size_bytes;
-				if (type == CompactionType::REWRITE_DELETES) {
-					// estimate size of remaining rows
-					file_size *= (1 - candidate.delete_ratio);
+		merge_files.push_back({candidate.file.id, file_size});
+	}
+	uint64_t compacted_files = 0;
+	for (auto &version : candidates) {
+		// the files of a schema version are rewritten under its table entry, sorted by its sort with its key prefix
+		const bool bind_to_latest = version.first == DConstants::INVALID_INDEX;
+		auto &version_table = GetVersionTable(bind_to_latest ? optional_idx() : optional_idx(version.first));
+		vector<DuckLakeSortPrefixKey> version_prefix;
+		if (type == CompactionType::MERGE_ADJACENT_TABLES && catalog.SupportsDataFileOrder()) {
+			version_prefix = GetSortKeyPrefix(version_table);
+		}
+		vector<DuckLakeMergePack> packs;
+		if (version_prefix.empty()) {
+			for (auto &entry : version.second) {
+				for (auto &pack : PackToTargetSize(merge_files, entry.second, target_file_size)) {
+					packs.push_back({std::move(pack), bind_to_latest});
 				}
-				const int64_t current_size_diff = NumericCast<int64_t>(current_file_size) - target_file_size;
-				const int64_t merged_size_diff = NumericCast<int64_t>(current_file_size + file_size) - target_file_size;
-				if (current_file_size > 0 && std::abs(merged_size_diff) >= std::abs(current_size_diff)) {
-					// adding this file would move away from target_file_size - stop
-					break;
-				}
-				// this file can be compacted along with the neighbors
-				current_file_size += file_size;
 			}
+		} else {
+			vector<DuckLakeMergeGroup> groups;
+			compaction_map_t<idx_t> partitions;
+			for (auto &entry : version.second) {
+				DuckLakeCompactionGroup partition;
+				partition.partition_id = entry.first.partition_id;
+				partition.partition_values = entry.first.partition_values;
+				auto partition_idx = partitions.emplace(partition, partitions.size()).first->second;
+				groups.push_back({std::move(entry.second), bind_to_latest, partition_idx});
+			}
+			// The planning takes the key ranges of all live files of the partitions that have something to merge, one
+			// file of each stands for its partition.
+			map<idx_t, DataFileIndex> partition_files;
+			set<DataFileIndex> partition_file_ids;
+			for (auto &group : groups) {
+				if (group.files.size() > 1 &&
+				    partition_files.emplace(group.partition, merge_files[group.files[0]].id).second) {
+					partition_file_ids.insert(merge_files[group.files[0]].id);
+				}
+			}
+			auto live_ranges =
+			    GetPartitionKeyRanges(context, metadata_manager, version_table, version_prefix, partition_file_ids);
+			vector<file_key_ranges_t> partition_ranges(partitions.size());
+			for (auto &entry : partition_files) {
+				partition_ranges[entry.first] = std::move(live_ranges[entry.second]);
+			}
+			packs = PlanMergePacks(version_prefix, merge_files, groups, partition_ranges, target_file_size);
+		}
 
-			if (start_idx < compaction_idx) {
-				idx_t compaction_file_count = compaction_idx - start_idx;
-				if (type == CompactionType::MERGE_ADJACENT_TABLES && compaction_file_count == 1) {
-					// If we only have one file to merge, we have nothing to compact
-					continue;
-				}
-				vector<DuckLakeCompactionFileEntry> compaction_files;
-				for (idx_t i = start_idx; i < compaction_idx; i++) {
-					compaction_files.push_back(std::move(files[candidate_list[i]]));
-				}
-				auto command = GenerateCompactionCommand(std::move(compaction_files), bind_to_latest);
-				if (command) {
-					compactions.push_back(std::move(command));
-				}
-				start_idx += compaction_file_count - 1;
+		// we have gathered all the candidate files per compaction group
+		// iterate over them to generate actual compaction commands
+		for (auto &pack : packs) {
+			if (type == CompactionType::MERGE_ADJACENT_TABLES && pack.files.size() <= 1) {
+				// If we only have one file to merge, we have nothing to compact
+				continue;
+			}
+			// The order of the keys decides which files are merged together, but a merge reads its files in the order
+			// they were written, which is the order of the candidates: then the first one is the oldest, and adjacent
+			// files are merged in order.
+			std::sort(pack.files.begin(), pack.files.end());
+			vector<DuckLakeCompactionFileEntry> compaction_files;
+			for (auto file_idx : pack.files) {
+				compaction_files.push_back(std::move(files[file_idx]));
+			}
+			auto command = GenerateCompactionCommand(std::move(compaction_files), pack.bind_to_latest);
+			if (command) {
+				compactions.push_back(std::move(command));
 			}
 			compacted_files++;
 			if (compacted_files >= max_files) {
-				break;
+				return;
 			}
-		}
-		if (compacted_files >= max_files) {
-			break;
 		}
 	}
 }
