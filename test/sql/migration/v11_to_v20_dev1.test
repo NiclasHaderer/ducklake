@@ -88,6 +88,12 @@ statement ok
 ALTER TABLE dl.type_keys SET SORTED BY (iv, st, l, m, bucket(8, l), id)
 
 statement ok
+CREATE TABLE dl.list_keys(l INTEGER[], id INTEGER)
+
+statement ok
+ALTER TABLE dl.list_keys SET SORTED BY (l, id)
+
+statement ok
 DETACH dl
 
 # a release catalog is attached at its own version
@@ -184,12 +190,20 @@ expression_keys	a	true	identity
 keys	"year"(ts)	true	year
 keys	bucket(8, a)	true	bucket(8)
 keys	renamed	true	identity
+list_keys	l	NULL	NULL
+list_keys	id	true	identity
 type_keys	iv	NULL	NULL
 type_keys	st	NULL	NULL
 type_keys	l	NULL	NULL
 type_keys	m	NULL	NULL
 type_keys	bucket(8, l)	true	bucket(8)
 type_keys	id	true	identity
+
+# a global sort points at the list column that setting the sort again makes a key
+statement error
+CALL ducklake_merge_adjacent_files('dl', 'list_keys', global_sort => true)
+----
+column l of type INTEGER[] is not recorded as a sort key; run ALTER TABLE ... SET SORTED BY again to make it one
 
 statement ok
 INSERT INTO dl.keys VALUES (1, TIMESTAMP '2024-01-01', 'x'), (2, TIMESTAMP '2025-01-01', 'y')
