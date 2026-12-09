@@ -34,6 +34,8 @@ struct DuckLakeSortPrefixKey {
 //! (year, epoch_*). When any field of the sort, at any position, is an SQL expression rather than a column or a
 //! partition transform of one, the prefix is empty, even if the fields before it are keys.
 vector<DuckLakeSortPrefixKey> GetSortKeyPrefix(DuckLakeTableEntry &table);
+//! Why the table has no sort key prefix, naming the first sort field that prevents it
+string GetSortKeyPrefixError(DuckLakeTableEntry &table);
 
 //! The bounds of the sort key prefix of one file. Both tuples are in sort order: lower sorts first, and a NULL value is
 //! the position of the NULL values of its key. Key i + 1 is only part of a tuple when key i has a single value in the
@@ -41,6 +43,9 @@ vector<DuckLakeSortPrefixKey> GetSortKeyPrefix(DuckLakeTableEntry &table);
 struct DuckLakeFileKeyRange {
 	vector<Value> lower;
 	vector<Value> upper;
+	//! The sort and the write that produced the file
+	optional_idx sort_id;
+	optional_idx write_id;
 };
 
 using file_key_ranges_t = map<DataFileIndex, DuckLakeFileKeyRange>;
@@ -87,5 +92,17 @@ vector<DuckLakeMergePack> PlanMergePacks(const vector<DuckLakeSortPrefixKey> &so
                                          const vector<DuckLakeMergeFile> &files,
                                          const vector<DuckLakeMergeGroup> &groups,
                                          const vector<file_key_ranges_t> &partition_ranges, idx_t target_file_size);
+
+//! Plans the global sort of one group of candidate files: returns the sets of files that are each sorted by one copy
+//! into files of the target size. Afterwards every file of the group is sorted by sort_id, and any two files of the
+//! group that are not of one sorted copy have key ranges that are apart, so reading the files in the order of their
+//! key ranges reads all rows in sort order. Small files are merged with their neighbours in key order unless a live
+//! file that is not a candidate lies between them. live_ranges holds the key ranges of all live files of the partition
+//! of the group, candidates the candidate files of all groups. full_ties is whether the prefix is the whole sort, so
+//! that rows with equal prefix keys are in sort order in any order
+vector<vector<idx_t>> PlanGlobalSort(const vector<DuckLakeSortPrefixKey> &sort_prefix, bool full_ties, idx_t sort_id,
+                                     const vector<DuckLakeMergeFile> &files, const vector<idx_t> &group,
+                                     const file_key_ranges_t &live_ranges, const set<DataFileIndex> &candidates,
+                                     idx_t target_file_size);
 
 } // namespace duckdb

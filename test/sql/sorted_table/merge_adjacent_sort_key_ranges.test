@@ -313,6 +313,20 @@ SELECT min(k), max(k), count(*) FROM no_prefix GROUP BY filename ORDER BY ALL
 
 endloop
 
+# the file statistics hold no minimum and maximum of a HUGEINT, so a HUGEINT key bounds no file either
+statement ok
+CREATE TABLE huge(h HUGEINT);
+ALTER TABLE huge SET SORTED BY (h);
+INSERT INTO huge SELECT i FROM range(0, 10) r(i);
+INSERT INTO huge SELECT NULL FROM range(0, 10) r(i);
+INSERT INTO huge SELECT i FROM range(20, 30) r(i);
+CALL ducklake_merge_adjacent_files('dl', 'huge');
+
+query I
+SELECT count(DISTINCT filename) FROM huge
+----
+1
+
 # a descending key packs the files from the largest key down
 statement ok
 CREATE TABLE descending(k BIGINT, v VARCHAR)
