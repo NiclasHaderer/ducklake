@@ -387,6 +387,9 @@ public:
 	bool SupportsRowVisibility() const {
 		return duckdb::SupportsRowVisibility(ducklake_version);
 	}
+	bool SupportsColumnMappingKey() const {
+		return duckdb::SupportsColumnMappingKey(ducklake_version);
+	}
 	//! Whether an expiry commits a snapshot whose changes list the expired snapshots
 	bool RecordsExpiredSnapshots() const {
 		return SupportsSnapshotTags();
