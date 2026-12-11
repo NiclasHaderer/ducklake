@@ -99,10 +99,12 @@ public:
 	                                              DuckLakeTableEntry &table, const DuckLakeTableEntry &latest_table,
 	                                              optional_ptr<DuckLakeSort> sort_data);
 	static vector<OrderByNode> ParseSortOrders(const DuckLakeSort &sort_data);
-	//! Bind ORDER BY expressions against a column list + table name (works before a table entry exists).
+	//! Bind the DuckDB dialect fields of a sort against a column list + table name (works before a table entry
+	//! exists). A field written as a partition key is computed by its partition transform, any other one as SQL.
 	static vector<BoundOrderByNode> BindSortOrders(Binder &binder, SchemaCatalogEntry &schema,
-	                                               const ColumnList &columns, const Identifier &table_name,
-	                                               TableIndex table_index, const vector<OrderByNode> &pre_bound_orders);
+	                                               const ColumnList &columns, const DuckLakeFieldData &field_data,
+	                                               const Identifier &table_name, TableIndex table_index,
+	                                               const DuckLakeSort &sort);
 	static DuckLakeTableEntry &GetLatestTableEntry(DuckLakeCatalog &catalog, DuckLakeTransaction &transaction,
 	                                               const DuckLakeTableEntry &table);
 	static unique_ptr<LogicalOperator>

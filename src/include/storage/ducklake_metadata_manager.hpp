@@ -462,6 +462,7 @@ public:
 	                            const string &snapshot);
 	virtual string GetFileColumnStatsTableStatement();
 	virtual string GetTableColumnStatsTableStatement();
+	virtual string GetSortExpressionTableStatement();
 	//! Get the version string written to ducklake_metadata
 	virtual string GetVersionString();
 	virtual DuckLakeMetadata LoadDuckLake();
@@ -524,7 +525,7 @@ public:
 	BuildCatalogForSnapshot(DuckLakeSnapshot snapshot,
 	                        const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
 	                        const string &base_data_path, const string &separator, bool supports_v1_1_metadata,
-	                        bool row_visibility, const DuckLakeBranchChain &chain);
+	                        bool row_visibility, bool sort_key_columns, const DuckLakeBranchChain &chain);
 	//! The global stats of every table of the snapshot, or of the given tables
 	virtual vector<DuckLakeGlobalStatsInfo> GetGlobalTableStats(DuckLakeSnapshot snapshot,
 	                                                            const vector<TableIndex> &table_ids = {});
@@ -641,7 +642,8 @@ public:
 	//! Emits the sort-key diff SQL. Caller supplies the existing sort state (fetched via
 	//! GetCatalogForSnapshot) since the diff is computed against it.
 	static string WriteNewSortKeys(const vector<DuckLakeSortInfo> &existing_sorts,
-	                               const vector<DuckLakeSortInfo> &new_sorts, bool row_visibility);
+	                               const vector<DuckLakeSortInfo> &new_sorts, bool row_visibility,
+	                               bool sort_key_columns);
 	static string WriteDroppedColumns(const vector<DuckLakeDroppedColumn> &dropped_columns, bool row_visibility);
 	//! Formats a column set as a SQL list of (table_id, column_id) rows
 	static string WriteColumnIdPairs(const map<TableIndex, set<FieldIndex>> &columns);
@@ -957,6 +959,17 @@ public:
 	//! The branch 0 events of the ranges a file table holds inline
 	static string VisibilityEventBackfillSql(const string &visibility_table, const string &file_table,
 	                                         const string &file_id_column);
+	//! The columns of the sort expressions that record a key written as a partition key, probed so an interrupted
+	//! step resumes
+	struct V2_0SortKeyColumns {
+		bool has_column_id = false;
+		bool has_transform = false;
+		bool has_pending_column_id = false;
+	};
+	V2_0SortKeyColumns ProbeV2_0SortKeyColumns();
+	//! Adds the columns the catalog lacks and records the column and transform of the current sort keys of main that
+	//! are written as partition keys. It reads the 2.0 layout, so it runs after the other steps.
+	void MigrateStableSortKeys(const V2_0SortKeyColumns &columns, const string &from_version);
 	static string GetSnapshotTagTableStatement();
 	static string GetBranchTableStatement();
 	//! Inserts the row of the main branch unless the table has it
@@ -1150,6 +1163,7 @@ public:
 		V2_0IdCounter id_counter;
 		V2_0ColumnIdCounter column_id_counter;
 		V2_0AddedColumns added_columns;
+		V2_0SortKeyColumns sort_key_columns;
 	};
 	V2_0Layout ProbeV2_0Layout();
 	//! Refuses the names and columns the inlined step cannot take and the inlined rows it does not convert

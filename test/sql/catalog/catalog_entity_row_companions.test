@@ -22,7 +22,7 @@ statement ok
 ALTER TABLE dl.t SET PARTITIONED BY (i)
 
 statement ok
-ALTER TABLE dl.t SET SORTED BY (j)
+ALTER TABLE dl.t SET SORTED BY (j + 1)
 
 statement ok
 CREATE MACRO dl.add_one(x) AS x + 1
@@ -30,7 +30,8 @@ CREATE MACRO dl.add_one(x) AS x + 1
 statement ok
 INSERT INTO dl.t VALUES (1, 2)
 
-# snapshot 6 renames j, which rewrites the sort key, 7 replaces the partition spec, 8 resets the sort, 9 drops the macro
+# snapshot 6 renames j, which rewrites the sort expression (a sort key on the column itself would follow the rename), 7
+# replaces the partition spec, 8 resets the sort, 9 drops the macro
 statement ok
 ALTER TABLE dl.t RENAME COLUMN j TO j2
 

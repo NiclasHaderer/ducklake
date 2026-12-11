@@ -508,16 +508,14 @@ void DuckLakeTableEntry::ValidateSortExpressionColumns(const ColumnList &columns
 	}
 }
 
-static DuckLakePartitionField GetPartitionField(const DuckLakeCatalog &ducklake_catalog, const ColumnList &columns,
-                                                DuckLakeFieldData &field_data, ParsedExpression &expr) {
+Identifier DuckLakeTableEntry::ParsePartitionKey(ParsedExpression &expr, DuckLakeTransform &transform) {
 	Identifier column_name;
-	DuckLakePartitionField field;
 
 	switch (expr.GetExpressionType()) {
 	case ExpressionType::COLUMN_REF: {
 		auto &colref = expr.Cast<ColumnRefExpression>();
 		column_name = GetUnqualifiedColumnName(colref);
-		field.transform.type = DuckLakeTransformType::IDENTITY;
+		transform.type = DuckLakeTransformType::IDENTITY;
 		break;
 	}
 	case ExpressionType::FUNCTION: {
@@ -527,7 +525,7 @@ static DuckLakePartitionField GetPartitionField(const DuckLakeCatalog &ducklake_
 
 		// BUCKET logic is different from the other transforms because it has two arguments.
 		if (name == "bucket") {
-			field.transform.type = DuckLakeTransformType::BUCKET;
+			transform.type = DuckLakeTransformType::BUCKET;
 			if (args.size() != 2) {
 				throw InvalidInputException("Expected bucket(bucket_count, column), but got %s", expr.ToString());
 			}
@@ -554,24 +552,18 @@ static DuckLakePartitionField GetPartitionField(const DuckLakeCatalog &ducklake_
 				throw InvalidInputException("Bucket count cannot exceed %d", NumericLimits<int32_t>::Maximum());
 			}
 
-			field.transform.bucket_count = bucket_count;
+			transform.bucket_count = bucket_count;
 			column_name = GetUnqualifiedColumnName(args[1].GetExpressionMutable()->Cast<ColumnRefExpression>());
 			break;
 		}
 
 		// Other transforms have one argument.
-		if (!DuckLakePartitionUtils::TryGetTransformType(name, field.transform.type) ||
-		    field.transform.type == DuckLakeTransformType::IDENTITY) {
+		if (!DuckLakePartitionUtils::TryGetTransformType(name, transform.type) ||
+		    transform.type == DuckLakeTransformType::IDENTITY) {
 			throw NotImplementedException("Unsupported partition function %s - only year, month, day, hour, "
 			                              "epoch_year, epoch_month, epoch_day, epoch_hour, and bucket are supported",
 			                              name);
 		}
-		if (DuckLakePartitionUtils::IsEpochTransform(field.transform.type) &&
-		    !ducklake_catalog.SupportsV1_1Metadata()) {
-			ThrowUnsupportedByVersion(ducklake_catalog.GetDuckLakeVersion(),
-			                          StringUtil::Format("the %s partition transform", name));
-		}
-
 		if (args.size() != 1 || args[0].GetExpressionMutable()->GetExpressionType() != ExpressionType::COLUMN_REF) {
 			throw NotImplementedException("Expected %s(column), but got %s", name, expr.ToString());
 		}
@@ -584,6 +576,18 @@ static DuckLakePartitionField GetPartitionField(const DuckLakeCatalog &ducklake_
 		                              "year/month/day/hour/epoch_year/epoch_month/epoch_day/epoch_hour/bucket are "
 		                              "supported",
 		                              expr.ToString());
+	}
+	return column_name;
+}
+
+static DuckLakePartitionField GetPartitionField(const DuckLakeCatalog &ducklake_catalog, const ColumnList &columns,
+                                                DuckLakeFieldData &field_data, ParsedExpression &expr) {
+	DuckLakePartitionField field;
+	auto column_name = DuckLakeTableEntry::ParsePartitionKey(expr, field.transform);
+	if (DuckLakePartitionUtils::IsEpochTransform(field.transform.type) && !ducklake_catalog.SupportsV1_1Metadata()) {
+		ThrowUnsupportedByVersion(ducklake_catalog.GetDuckLakeVersion(),
+		                          StringUtil::Format("the %s partition transform",
+		                                             DuckLakePartitionUtils::GetTransformName(field.transform.type)));
 	}
 	if (!columns.ColumnExists(column_name)) {
 		throw CatalogException("Unexpected partition key - column %s does not exist", column_name);
@@ -1315,7 +1319,52 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, 
 	return std::move(result);
 }
 
-unique_ptr<DuckLakeSort> DuckLakeTableEntry::BuildSortData(DuckLakeTransaction &transaction, const ColumnList &columns,
+//! Whether the exception rejects an expression as a partition key, as opposed to failing for another reason
+static bool RejectsPartitionKey(std::exception &ex) {
+	ErrorData error(ex);
+	return error.Type() == ExceptionType::INVALID_INPUT || error.Type() == ExceptionType::NOT_IMPLEMENTED;
+}
+
+optional<DuckLakePartitionField> DuckLakeTableEntry::GetSortKey(
+    optional_ptr<ClientContext> context, ParsedExpression &expr,
+    const std::function<optional<pair<FieldIndex, LogicalType>>(const Identifier &)> &find_column) {
+	if (expr.GetExpressionType() == ExpressionType::FUNCTION) {
+		// a qualified name can only call a user function, never the transform
+		auto &name = expr.Cast<FunctionExpression>().GetQualifiedName();
+		if (!name.Catalog().empty() || !name.Schema().empty()) {
+			return nullopt;
+		}
+	}
+	DuckLakePartitionField key;
+	Identifier column_name;
+	try {
+		column_name = ParsePartitionKey(expr, key.transform);
+	} catch (std::exception &ex) {
+		if (RejectsPartitionKey(ex)) {
+			return nullopt;
+		}
+		throw;
+	}
+	auto column = find_column(column_name);
+	if (!column || column->second.id() == LogicalTypeId::SQLNULL) {
+		return nullopt;
+	}
+	key.field_id = column->first;
+	if (context) {
+		try {
+			DuckLakePartitionUtils::VerifyTransformSupportsType(*context, key, column_name, column->second);
+		} catch (std::exception &ex) {
+			if (RejectsPartitionKey(ex)) {
+				return nullopt;
+			}
+			throw;
+		}
+	}
+	return key;
+}
+
+unique_ptr<DuckLakeSort> DuckLakeTableEntry::BuildSortData(ClientContext &context, DuckLakeTransaction &transaction,
+                                                           const ColumnList &columns, DuckLakeFieldData &field_data,
                                                            const vector<OrderByNode> &orders) {
 	if (orders.empty()) {
 		return nullptr;
@@ -1324,6 +1373,14 @@ unique_ptr<DuckLakeSort> DuckLakeTableEntry::BuildSortData(DuckLakeTransaction &
 	auto sort_data = make_uniq<DuckLakeSort>();
 	sort_data->sort_id = transaction.GetLocalCatalogId();
 	sort_data->local_sort_id = sort_data->sort_id;
+	auto find_column = [&](const Identifier &name) -> optional<pair<FieldIndex, LogicalType>> {
+		if (!columns.ColumnExists(name)) {
+			return nullopt;
+		}
+		auto &column = columns.GetColumn(name);
+		auto &field_id = field_data.GetByRootIndex(PhysicalIndex(column.StorageOid()));
+		return make_pair(field_id.GetFieldIndex(), column.Type());
+	};
 	for (idx_t order_node_idx = 0; order_node_idx < orders.size(); order_node_idx++) {
 		auto &order_node = orders[order_node_idx];
 		DuckLakeSortFieldInfo sort_field;
@@ -1335,12 +1392,31 @@ unique_ptr<DuckLakeSort> DuckLakeTableEntry::BuildSortData(DuckLakeTransaction &
 		// Store the null order the catalog reads back, so a re-issued clause compares equal.
 		sort_field.null_order = order_node.null_order == OrderByNullType::NULLS_FIRST ? OrderByNullType::NULLS_FIRST
 		                                                                              : OrderByNullType::NULLS_LAST;
+		// older catalogs cannot store the key, so the spec would mean something else once it is read back
+		if (transaction.GetCatalog().SupportsSortKeyColumns()) {
+			sort_field.key = GetSortKey(&context, *order_node.expression, find_column);
+			auto &expr = *order_node.expression;
+			if (!sort_field.key && expr.GetExpressionType() == ExpressionType::FUNCTION &&
+			    expr.Cast<FunctionExpression>().GetQualifiedName().Schema().empty() &&
+			    expr.Cast<FunctionExpression>().GetQualifiedName().Catalog().empty() &&
+			    StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "bucket")) {
+				// SQL has no bucket function, so report why the key is not a partition key instead of every insert
+				// failing to bind it
+				auto key = GetPartitionField(transaction.GetCatalog(), columns, field_data, expr);
+				auto &column = *field_data.GetByFieldIndex(key.field_id);
+				DuckLakePartitionUtils::VerifyTransformSupportsType(context, key, column.Name(), column.Type());
+			}
+		}
+		if (sort_field.key) {
+			sort_field.key->partition_key_index = order_node_idx;
+		}
 		sort_data->fields.push_back(sort_field);
 	}
 	return sort_data;
 }
 
-unique_ptr<DuckLakeSort> DuckLakeTableEntry::BuildSortData(DuckLakeTransaction &transaction, const ColumnList &columns,
+unique_ptr<DuckLakeSort> DuckLakeTableEntry::BuildSortData(ClientContext &context, DuckLakeTransaction &transaction,
+                                                           const ColumnList &columns, DuckLakeFieldData &field_data,
                                                            const vector<unique_ptr<ParsedExpression>> &sort_keys) {
 	// SORTED BY gives bare exprs; wrap each ASC/ORDER_DEFAULT (matches ALTER TABLE ... SET SORTED BY).
 	vector<OrderByNode> orders;
@@ -1348,10 +1424,11 @@ unique_ptr<DuckLakeSort> DuckLakeTableEntry::BuildSortData(DuckLakeTransaction &
 	for (auto &expr : sort_keys) {
 		orders.emplace_back(OrderType::ASCENDING, OrderByNullType::ORDER_DEFAULT, expr->Copy());
 	}
-	return BuildSortData(transaction, columns, orders);
+	return BuildSortData(context, transaction, columns, field_data, orders);
 }
 
-unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(DuckLakeTransaction &transaction, SetSortedByInfo &info) {
+unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(ClientContext &context, DuckLakeTransaction &transaction,
+                                                        SetSortedByInfo &info) {
 	auto create_info = GetInfo();
 	auto &table_info = create_info->Cast<CreateTableInfo>();
 
@@ -1359,7 +1436,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterTable(DuckLakeTransaction &tra
 		// RESET SORTED BY on a table that has no sort data
 		return nullptr;
 	}
-	auto sort_data = BuildSortData(transaction, GetColumns(), info.orders);
+	auto sort_data = BuildSortData(context, transaction, GetColumns(), GetFieldData(), info.orders);
 	if (sort_data && FieldsMatch(GetSortData(), *sort_data)) {
 		return nullptr;
 	}
@@ -1518,7 +1595,7 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterEntry(ClientContext &context, 
 	case AlterTableType::SET_DEFAULT:
 		return AlterTable(context, transaction, info.Cast<SetDefaultInfo>());
 	case AlterTableType::SET_SORTED_BY:
-		return AlterTable(transaction, info.Cast<SetSortedByInfo>());
+		return AlterTable(context, transaction, info.Cast<SetSortedByInfo>());
 	case AlterTableType::SET_TABLE_OPTIONS:
 		return AlterTable(context, transaction, info.Cast<SetTableOptionsInfo>());
 	case AlterTableType::RESET_TABLE_OPTIONS:

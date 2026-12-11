@@ -237,7 +237,7 @@ SELECT 6000 + b, 2000 + b, getvariable('own'), b
 FROM (VALUES (getvariable('dev'), 'dev'), (getvariable('keep'), 'keep')) bs(b, name)
 
 statement ok
-INSERT INTO meta.ducklake_sort_expression
+INSERT INTO meta.ducklake_sort_expression (sort_id, table_id, sort_key_index, expression, dialect, sort_direction, null_order)
 SELECT 6000 + b, 2000 + b, 0, 'i', 'duckdb', 'ASC', 'NULLS_LAST'
 FROM (VALUES (getvariable('dev'), 'dev'), (getvariable('keep'), 'keep')) bs(b, name)
 

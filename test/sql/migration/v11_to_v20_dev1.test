@@ -44,6 +44,41 @@ write_id
 statement ok
 DELETE FROM dl.t WHERE i = 43
 
+# sort keys written as partition keys, one of them on a renamed column, and one that is not
+statement ok
+CREATE TABLE dl.keys(a INTEGER, ts TIMESTAMP, s VARCHAR)
+
+statement ok
+ALTER TABLE dl.keys SET SORTED BY (year(ts) DESC, bucket(8, a), s)
+
+statement ok
+ALTER TABLE dl.keys RENAME COLUMN s TO renamed
+
+# a 1.1 catalog cannot store keys written as partition keys, so the sort evaluates them as SQL from the start, as it
+# does once they are read back
+statement ok
+BEGIN
+
+statement ok
+CREATE TABLE dl.bucketed(i INTEGER)
+
+statement ok
+ALTER TABLE dl.bucketed SET SORTED BY (bucket(8, i))
+
+statement error
+INSERT INTO dl.bucketed VALUES (1)
+----
+bucket
+
+statement ok
+ROLLBACK
+
+statement ok
+CREATE TABLE dl.expression_keys(a INTEGER)
+
+statement ok
+ALTER TABLE dl.expression_keys SET SORTED BY (a + 1, a)
+
 statement ok
 DETACH dl
 
@@ -113,7 +148,7 @@ statement ok
 INSERT INTO dl.t VALUES (1), (0)
 
 statement ok
-SET VARIABLE t_sort_id = (SELECT sort_id FROM meta.ducklake_sort_info WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility))
+SET VARIABLE t_sort_id = (SELECT sort_id FROM meta.ducklake_sort_info WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility) AND table_id = (SELECT table_id FROM meta.ducklake_table WHERE table_name = 't' AND table_id NOT IN (SELECT table_id FROM meta.ducklake_table_visibility)))
 
 query I
 SELECT count(*) FROM meta.ducklake_data_file WHERE sort_id = getvariable('t_sort_id') AND write_id = data_file_id
@@ -122,6 +157,63 @@ SELECT count(*) FROM meta.ducklake_data_file WHERE sort_id = getvariable('t_sort
 
 statement ok
 DELETE FROM dl.t WHERE i < 2
+
+# the migration records the column and transform of the current sort keys written as partition keys
+query TTIT
+SELECT tbl.table_name, expr.expression, expr.column_id = col.column_id, expr.transform
+FROM meta.ducklake_sort_expression expr
+JOIN meta.ducklake_sort_info info USING (sort_id, table_id)
+JOIN meta.ducklake_table tbl USING (table_id)
+LEFT JOIN meta.ducklake_column col ON col.table_id = expr.table_id AND col.column_id = expr.column_id
+    AND NOT EXISTS (SELECT 1 FROM meta.ducklake_column_visibility e
+        WHERE e.table_id = col.table_id AND e.column_id = col.column_id AND e.row_snapshot = col.begin_snapshot)
+WHERE info.sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility)
+    AND tbl.table_id NOT IN (SELECT table_id FROM meta.ducklake_table_visibility) AND tbl.table_name <> 't'
+ORDER BY tbl.table_name, expr.sort_key_index
+----
+expression_keys	(a + 1)	NULL	NULL
+expression_keys	a	true	identity
+keys	"year"(ts)	true	year
+keys	bucket(8, a)	true	bucket(8)
+keys	renamed	true	identity
+
+statement ok
+INSERT INTO dl.keys VALUES (1, TIMESTAMP '2024-01-01', 'x'), (2, TIMESTAMP '2025-01-01', 'y')
+
+statement ok
+INSERT INTO dl.expression_keys VALUES (2), (1)
+
+query II
+SELECT tbl.table_name, count(*) FILTER (sort_id IS NOT NULL) FROM meta.ducklake_data_file JOIN meta.ducklake_table tbl USING (table_id)
+WHERE tbl.table_name IN ('keys', 'expression_keys') GROUP BY ALL ORDER BY ALL
+----
+expression_keys	0
+keys	1
+
+query I
+SELECT a FROM dl.keys ORDER BY file_row_number
+----
+2
+1
+
+# a sort set after the migration writes its keys into the columns the migration added
+statement ok
+ALTER TABLE dl.keys SET SORTED BY (a DESC)
+
+statement ok
+INSERT INTO dl.keys VALUES (3, TIMESTAMP '2024-01-01', 'z'), (4, TIMESTAMP '2024-01-01', 'w')
+
+query I
+SELECT count(*) FROM meta.ducklake_data_file
+WHERE sort_id = (SELECT sort_id FROM meta.ducklake_sort_info WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility)
+    AND table_id = (SELECT table_id FROM meta.ducklake_table WHERE table_name = 'keys'))
+----
+1
+
+query I
+SELECT list(a ORDER BY file_row_number) FROM dl.keys WHERE a >= 3
+----
+[4, 3]
 
 statement ok
 DETACH dl

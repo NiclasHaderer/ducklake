@@ -244,10 +244,11 @@ static string GetFlushSortOrderSQL(ClientContext &context, DuckLakeCatalog &cata
 	if (!sort_data) {
 		return string();
 	}
-	auto orders = DuckLakeCompactor::ParseSortOrders(*sort_data);
 	// bind in the user context so an invalid sort reports the same error as an insert
-	auto bound_orders = DuckLakeCompactor::BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(),
-	                                                      latest_table.name, binder.GenerateTableIndex(), orders);
+	auto bound_orders =
+	    DuckLakeCompactor::BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(),
+	                                      latest_table.GetFieldData(), latest_table.name, binder.GenerateTableIndex(),
+	                                      *sort_data);
 	for (auto &order : bound_orders) {
 		if (order.expression->IsVolatile()) {
 			// a volatile key has no stable order to sort the flushed rows by

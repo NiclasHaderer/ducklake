@@ -11,11 +11,18 @@
 
 namespace duckdb {
 
-optional_idx DuckLakeSort::WrittenSortId() const {
+bool DuckLakeSort::IsStable() const {
 	for (auto &field : fields) {
-		if (!IsDuckDBDialect(field.dialect)) {
-			return optional_idx();
+		if (!field.key) {
+			return false;
 		}
+	}
+	return true;
+}
+
+optional_idx DuckLakeSort::WrittenSortId() const {
+	if (!IsStable()) {
+		return optional_idx();
 	}
 	return sort_id;
 }

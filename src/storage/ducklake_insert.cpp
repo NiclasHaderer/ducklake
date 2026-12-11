@@ -734,13 +734,13 @@ private:
 
 //! Wrap the pipeline in an ORDER BY on the sort keys, usable before the table entry exists (CTAS)
 static void PlanInsertSort(ClientContext &context, PhysicalPlanGenerator &planner, DuckLakeInsertPipeline &pipeline,
-                           SchemaCatalogEntry &schema, const ColumnList &columns, const Identifier &table_name,
-                           DuckLakeSort &sort_data) {
+                           SchemaCatalogEntry &schema, const ColumnList &columns, const DuckLakeFieldData &field_data,
+                           const Identifier &table_name, DuckLakeSort &sort_data) {
 	auto &plan = pipeline.root.get();
 	auto binder = Binder::CreateBinder(context);
 	TableIndex table_index(0);
-	auto orders = DuckLakeCompactor::BindSortOrders(*binder, schema, columns, table_name, table_index,
-	                                                DuckLakeCompactor::ParseSortOrders(sort_data));
+	auto orders =
+	    DuckLakeCompactor::BindSortOrders(*binder, schema, columns, field_data, table_name, table_index, sort_data);
 	// the sort keys are bound after the statement, which can neither register their writes nor rebind for them
 	auto &properties = binder->GetStatementProperties();
 	auto &catalog_name = schema.ParentCatalog().GetName();
@@ -784,12 +784,14 @@ static void PlanInsertSort(ClientContext &context, PhysicalPlanGenerator &planne
 
 DuckLakeInsertPipeline DuckLakeInsert::PlanInsertPipeline(ClientContext &context, PhysicalPlanGenerator &planner,
                                                           PhysicalOperator &plan, SchemaCatalogEntry &schema,
-                                                          const ColumnList &columns, const Identifier &table_name,
+                                                          const ColumnList &columns,
+                                                          const DuckLakeFieldData &field_data,
+                                                          const Identifier &table_name,
                                                           optional_ptr<DuckLakeSort> sort_data, bool sort_on_insert,
                                                           idx_t data_inlining_row_limit) {
 	DuckLakeInsertPipeline result {plan, nullptr};
 	if (sort_data && sort_on_insert) {
-		PlanInsertSort(context, planner, result, schema, columns, table_name, *sort_data);
+		PlanInsertSort(context, planner, result, schema, columns, field_data, table_name, *sort_data);
 	}
 	if (data_inlining_row_limit > 0) {
 		auto &inline_data =
@@ -798,7 +800,7 @@ DuckLakeInsertPipeline DuckLakeInsert::PlanInsertPipeline(ClientContext &context
 		result.root = inline_data;
 		// with sort_on_insert off only the Parquet bound overflow rows are sorted, after inlining
 		if (sort_data && !sort_on_insert) {
-			PlanInsertSort(context, planner, result, schema, columns, table_name, *sort_data);
+			PlanInsertSort(context, planner, result, schema, columns, field_data, table_name, *sort_data);
 		}
 	}
 	return result;
@@ -869,8 +871,9 @@ PhysicalOperator &DuckLakeCatalog::PlanInsert(ClientContext &context, PhysicalPl
 	auto &ducklake_table = op.table.Cast<DuckLakeTableEntry>();
 	auto &verified_plan = DuckLakeVerifyNotNull::Plan(planner, ducklake_table, *plan);
 	auto pipeline = DuckLakeInsert::PlanInsertPipeline(
-	    context, planner, verified_plan, ducklake_table.schema, ducklake_table.GetColumns(), ducklake_table.name,
-	    ducklake_table.GetSortData(), SortOnInsert(ducklake_table), GetInliningLimit(context, ducklake_table));
+	    context, planner, verified_plan, ducklake_table.schema, ducklake_table.GetColumns(),
+	    ducklake_table.GetFieldData(), ducklake_table.name, ducklake_table.GetSortData(), SortOnInsert(ducklake_table),
+	    GetInliningLimit(context, ducklake_table));
 
 	DuckLakeCopyInput copy_input(context, ducklake_table);
 	auto &physical_copy = DuckLakeInsert::PlanCopyForInsert(context, planner, copy_input, pipeline);
@@ -896,15 +899,16 @@ PhysicalOperator &DuckLakeCatalog::PlanCreateTableAs(ClientContext &context, Phy
 		partition_data = DuckLakeTableEntry::BuildPartitionData(context, duck_transaction, columns, *field_data,
 		                                                        create_info.partition_keys);
 	}
-	auto sort_data = DuckLakeTableEntry::BuildSortData(duck_transaction, columns, create_info.sort_keys);
+	auto sort_data =
+	    DuckLakeTableEntry::BuildSortData(context, duck_transaction, columns, *field_data, create_info.sort_keys);
 	auto table_options = DuckLakeTableEntry::ParseTableOptions(
 	    context, *this, create_info.options, columns, *field_data, partition_data.get(), create_info.GetTableName());
 
 	// No table id yet, so the WITH options stand in for the table scope
 	DuckLakeOptionScope scope(duck_schema.GetSchemaId(), TableIndex(), &table_options);
 	auto pipeline = DuckLakeInsert::PlanInsertPipeline(
-	    context, planner, plan, op.schema, columns, create_info.GetTableName(), sort_data.get(), SortOnInsert(scope),
-	    GetInliningLimit(context, create_info.GetTableName(), scope, columns));
+	    context, planner, plan, op.schema, columns, *field_data, create_info.GetTableName(), sort_data.get(),
+	    SortOnInsert(scope), GetInliningLimit(context, create_info.GetTableName(), scope, columns));
 
 	DuckLakeTypes::CheckSupportedTypes(columns, GetDuckLakeVersion());
 	auto table_uuid = duck_transaction.GenerateUUID();

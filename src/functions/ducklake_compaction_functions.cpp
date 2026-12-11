@@ -56,22 +56,51 @@ vector<OrderByNode> DuckLakeCompactor::ParseSortOrders(const DuckLakeSort &sort_
 }
 
 vector<BoundOrderByNode> DuckLakeCompactor::BindSortOrders(Binder &binder, SchemaCatalogEntry &schema,
-                                                           const ColumnList &columns, const Identifier &table_name,
-                                                           TableIndex table_index,
-                                                           const vector<OrderByNode> &pre_bound_orders) {
-	DuckLakeTableEntry::ValidateSortExpressionColumns(columns, pre_bound_orders);
-	vector<OrderByNode> orders;
-	for (auto &order : pre_bound_orders) {
-		orders.emplace_back(order.type, order.null_order, order.expression->Copy());
+                                                           const ColumnList &columns,
+                                                           const DuckLakeFieldData &field_data,
+                                                           const Identifier &table_name, TableIndex table_index,
+                                                           const DuckLakeSort &sort) {
+	vector<OrderByNode> sql_orders;
+	for (auto &field : sort.fields) {
+		if (IsDuckDBDialect(field.dialect) && !field.key) {
+			auto parsed_expression = Parser::GetBuiltinParser().ParseExpressionList(field.expression);
+			sql_orders.emplace_back(field.sort_direction, field.null_order, std::move(parsed_expression[0]));
+		}
 	}
-	auto sort_binder = Binder::CreateBinder(binder.context, &binder);
-	// a search path cannot name a nested schema
-	if (!schema.GetParentSchema()) {
-		// names in the sort expressions resolve in the schema of the table first, as in a view
-		sort_binder->SetSearchPath(schema.ParentCatalog(), schema.name);
+	vector<BoundOrderByNode> bound_sql_orders;
+	if (!sql_orders.empty()) {
+		DuckLakeTableEntry::ValidateSortExpressionColumns(columns, sql_orders);
+		auto sort_binder = Binder::CreateBinder(binder.context, &binder);
+		// a search path cannot name a nested schema
+		if (!schema.GetParentSchema()) {
+			// names in the sort expressions resolve in the schema of the table first, as in a view
+			sort_binder->SetSearchPath(schema.ParentCatalog(), schema.name);
+		}
+		bound_sql_orders =
+		    BindOrderByNodes(*sort_binder, table_index, table_name, StringsToIdentifiers(columns.GetColumnNames()),
+		                     columns.GetColumnTypes(), sql_orders);
 	}
-	return BindOrderByNodes(*sort_binder, table_index, table_name, StringsToIdentifiers(columns.GetColumnNames()),
-	                        columns.GetColumnTypes(), orders);
+	vector<BoundOrderByNode> result;
+	idx_t sql_order_idx = 0;
+	for (auto &field : sort.fields) {
+		if (!IsDuckDBDialect(field.dialect)) {
+			continue;
+		}
+		if (!field.key) {
+			result.push_back(std::move(bound_sql_orders[sql_order_idx++]));
+			continue;
+		}
+		auto field_id = field_data.GetByFieldIndex(field.key->field_id);
+		if (!field_id) {
+			throw InternalException("DuckLake sort key references a column that is not in the table");
+		}
+		auto &column = columns.GetColumn(field_id->Name());
+		auto column_ref = make_uniq<BoundColumnRefExpression>(
+		    column.Name(), column.Type(), ColumnBinding(table_index, ProjectionIndex(column.Logical().index)));
+		auto key = DuckLakePartitionUtils::ApplyPartitionTransform(binder.context, std::move(column_ref), *field.key);
+		result.emplace_back(field.sort_direction, field.null_order, std::move(key));
+	}
+	return result;
 }
 
 PhysicalOperator &DuckLakeLogicalCompaction::CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) {
@@ -505,10 +534,9 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique
 	auto bindings = plan->GetColumnBindings();
 	D_ASSERT(!bindings.empty());
 	auto scan_index = bindings[0].table_index;
-	auto sort_orders = ParseSortOrders(*sort_data);
 	// the sort refers to the latest table, an invalid one reports the same error as an insert
-	auto orders = BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(), latest_table.name, scan_index,
-	                             sort_orders);
+	auto orders = BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(), latest_table.GetFieldData(),
+	                             latest_table.name, scan_index, *sort_data);
 	if (orders.empty()) {
 		// Then the sorts were not in the DuckDB dialect and we return the original plan
 		return std::move(plan);

@@ -390,6 +390,9 @@ public:
 	bool SupportsDataFileOrder() const {
 		return duckdb::SupportsDataFileOrder(ducklake_version);
 	}
+	bool SupportsSortKeyColumns() const {
+		return duckdb::SupportsSortKeyColumns(ducklake_version);
+	}
 	//! Whether an expiry commits a snapshot whose changes list the expired snapshots
 	bool RecordsExpiredSnapshots() const {
 		return SupportsSnapshotTags();
