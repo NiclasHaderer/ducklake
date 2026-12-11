@@ -679,6 +679,9 @@ struct DuckLakeMergeAdjacentOptions {
 	Value newer_than;
 	//! If set, only files written before this timestamp are considered for compaction
 	Value older_than;
+	//! Whether files at or above the target size are candidates too and the files are rewritten so that each
+	//! partition is sorted across its files
+	bool global_sort = false;
 };
 
 //! The statistics of one column in one data file, as far as the catalog has them
@@ -697,6 +700,14 @@ struct DuckLakeFileKeyStats {
 	bool max_is_exact = false;
 	//! False only when the catalog says that the file holds no NaN, which min and max leave out
 	bool can_contain_nan = true;
+};
+
+//! The statistics of the sort key columns of one data file and the sort and write that produced it
+struct DuckLakeFileSortStats {
+	//! One entry per requested column
+	vector<DuckLakeFileKeyStats> key_stats;
+	optional_idx sort_id;
+	optional_idx write_id;
 };
 
 struct DuckLakeFileSizeOptions : public DuckLakeMergeAdjacentOptions {

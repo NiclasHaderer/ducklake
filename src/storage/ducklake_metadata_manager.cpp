@@ -5467,7 +5467,12 @@ vector<DuckLakeCompactionFileEntry> DuckLakeMetadataManager::GetFilesForCompacti
 
 	// Add file filtering for MERGE_ADJACENT_TABLES compaction
 	if (type == CompactionType::MERGE_ADJACENT_TABLES) {
-		file_filter_clause += FileSizeFilter("data.file_size_bytes", options.min_file_size, effective_max_file_size);
+		// a global sort also rewrites files of the target size, unless the call caps the size
+		optional_idx max_file_size;
+		if (!options.global_sort || options.max_file_size.IsValid()) {
+			max_file_size = effective_max_file_size;
+		}
+		file_filter_clause += FileSizeFilter("data.file_size_bytes", options.min_file_size, max_file_size);
 		auto main_snapshots = MainSnapshotFilter();
 		// filter on snapshot ids (commit order), not snapshot_time (transaction start), so late commits count as newer
 		auto first_snapshot_at = [&](const Value &timestamp) {
@@ -5647,11 +5652,11 @@ ORDER BY data.begin_snapshot ASC, data.row_id_start ASC, data.data_file_id ASC, 
 	return files;
 }
 
-map<DataFileIndex, map<DataFileIndex, vector<DuckLakeFileKeyStats>>>
+map<DataFileIndex, map<DataFileIndex, DuckLakeFileSortStats>>
 DuckLakeMetadataManager::GetPartitionFileKeyStats(TableIndex table_id, const vector<FieldIndex> &column_ids,
                                                   const set<DataFileIndex> &partition_files) {
-	D_ASSERT(transaction.GetCatalog().SupportsV1_1Metadata());
-	map<DataFileIndex, map<DataFileIndex, vector<DuckLakeFileKeyStats>>> bounds;
+	D_ASSERT(transaction.GetCatalog().SupportsDataFileOrder());
+	map<DataFileIndex, map<DataFileIndex, DuckLakeFileSortStats>> bounds;
 	if (column_ids.empty() || partition_files.empty()) {
 		return bounds;
 	}
@@ -5660,7 +5665,7 @@ DuckLakeMetadataManager::GetPartitionFileKeyStats(TableIndex table_id, const vec
 	auto result = Query(transaction.GetSnapshot(),
 	                    StringUtil::Format(R"(
 WITH file_partition AS (
-	SELECT data_file_id, partition_id, end_snapshot, partition_values
+	SELECT data_file_id, partition_id, end_snapshot, partition_values, sort_id, write_id
 	FROM %s data_file
 	LEFT JOIN (
 		SELECT data_file_id, LIST({'key': partition_key_index, 'value': partition_value} ORDER BY partition_key_index) AS partition_values
@@ -5668,7 +5673,8 @@ WITH file_partition AS (
 		WHERE table_id = %d
 		GROUP BY data_file_id) USING (data_file_id))
 SELECT partition_file.data_file_id, data.data_file_id, stats.column_id, stats.min_value, stats.max_value,
-	stats.null_count, stats.value_count, stats.contains_nan, stats.min_is_exact, stats.max_is_exact
+	stats.null_count, stats.value_count, stats.contains_nan, stats.min_is_exact, stats.max_is_exact, data.sort_id,
+	data.write_id
 FROM file_partition partition_file
 JOIN file_partition data
 	ON data.partition_id IS NOT DISTINCT FROM partition_file.partition_id
@@ -5681,10 +5687,12 @@ WHERE partition_file.data_file_id IN (%s) AND data.end_snapshot IS NULL)",
 	result->ThrowIfError("Failed to get the file statistics of the partitions of a table from DuckLake: ");
 	for (auto &row : *result) {
 		auto &partition_bounds = bounds[DataFileIndex(row.GetValue<idx_t>(0))];
-		auto &file_stats = partition_bounds
-		                       .emplace(DataFileIndex(row.GetValue<idx_t>(1)),
-		                                vector<DuckLakeFileKeyStats>(column_ids.size()))
-		                       .first->second;
+		auto &file = partition_bounds[DataFileIndex(row.GetValue<idx_t>(1))];
+		if (file.key_stats.empty()) {
+			file.key_stats.resize(column_ids.size());
+			file.sort_id = OptIdx(row, 10);
+			file.write_id = OptIdx(row, 11);
+		}
 		if (row.IsNull(2)) {
 			continue;
 		}
@@ -5708,7 +5716,7 @@ WHERE partition_file.data_file_id IN (%s) AND data.end_snapshot IS NULL)",
 		auto column_id = row.GetValue<idx_t>(2);
 		for (idx_t i = 0; i < column_ids.size(); i++) {
 			if (column_ids[i].index == column_id) {
-				file_stats[i] = stats;
+				file.key_stats[i] = stats;
 			}
 		}
 	}
@@ -10383,10 +10391,12 @@ static string TablesWithLiveFilesQuery(bool file_events, const string &file_sour
 
 unordered_set<idx_t>
 DuckLakeMetadataManager::GetTablesWithMergeCandidates(const DuckLakeMergeAdjacentOptions &options) {
-	// a merge needs two live files of a table within the size bounds of the call
+	// a merge needs two live files of a table within the size bounds of the call, a global sort also rewrites a single
+	// file that is not sorted
 	auto file_filter = FileSizeFilter("file_size_bytes", options.min_file_size, options.max_file_size);
+	idx_t more_than = options.global_sort ? 0 : 1;
 	auto result = Query(TablesWithLiveFilesQuery(WritesFileVisibilityEvents(), DataFiles(), "ducklake_file_visibility",
-	                                             1, file_filter));
+	                                             more_than, file_filter));
 	result->ThrowIfError("Failed to get the tables with merge candidates from DuckLake: ");
 	unordered_set<idx_t> table_ids;
 	for (auto &row : *result) {

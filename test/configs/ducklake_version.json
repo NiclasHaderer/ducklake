@@ -89,6 +89,12 @@
       ]
     },
     {
+      "reason": "A global sort needs the sort and write of each data file, which DuckLake 2.0 records, and is an error on a catalog pinned to 1.0",
+      "paths": [
+        "test/sql/sorted_table/global_sort.test"
+      ]
+    },
+    {
       "reason": "Time travel by timestamp checks the expired_snapshot changes that expiries write from DuckLake 2.0 on, a catalog pinned to 1.0 writes none",
       "paths": [
         "test/sql/time_travel/at_timestamp_expired_snapshots.test",

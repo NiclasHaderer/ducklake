@@ -1,0 +1,510 @@
+# name: test/sql/sorted_table/global_sort.test
+# description: merge_adjacent_files with global_sort rewrites each partition of a sorted table into sorted files whose key ranges are apart, and a second call rewrites nothing
+# group: [sorted_table]
+
+require ducklake
+
+require parquet
+
+require icu
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/global_sort', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+# a sorted copy rotates its file after a chunk of 2048 rows, which is above the target size
+statement ok
+CALL dl.set_option('target_file_size', '9KB');
+CALL dl.set_option('parquet_row_group_size', 100);
+
+statement ok
+CREATE TEMP MACRO live_files(name) AS TABLE
+SELECT f.* FROM __ducklake_metadata_dl.ducklake_data_file f JOIN __ducklake_metadata_dl.ducklake_table t USING (table_id)
+WHERE t.table_name = name
+    AND NOT EXISTS (SELECT 1 FROM __ducklake_metadata_dl.ducklake_table_visibility e WHERE e.table_id = t.table_id AND e.row_snapshot = t.begin_snapshot)
+    AND f.data_file_id NOT IN (SELECT data_file_id FROM __ducklake_metadata_dl.ducklake_file_visibility WHERE is_delete);
+CREATE TEMP MACRO current_sort_id(name) AS (
+SELECT s.sort_id FROM __ducklake_metadata_dl.ducklake_sort_info s JOIN __ducklake_metadata_dl.ducklake_table t USING (table_id)
+WHERE t.table_name = name
+    AND NOT EXISTS (SELECT 1 FROM __ducklake_metadata_dl.ducklake_table_visibility e WHERE e.table_id = t.table_id AND e.row_snapshot = t.begin_snapshot)
+    AND s.sort_id NOT IN (SELECT sort_id FROM __ducklake_metadata_dl.ducklake_sort_visibility));
+
+# Reads a view of filename, file_row_number, part and r, the rank of the row in the full sort order. Counts the rows of
+# a file that are out of order, and the files of a part whose ranks overlap the files before them.
+statement ok
+CREATE TEMP MACRO out_of_order(ranked) AS TABLE
+SELECT count(*) FILTER (prev_r > r) AS in_files, (
+	SELECT count(*) FROM (
+		SELECT lo, lag(hi) OVER (PARTITION BY part ORDER BY lo, hi) AS prev_hi
+		FROM (SELECT min(part) AS part, min(r) AS lo, max(r) AS hi FROM query_table(ranked) GROUP BY filename))
+	WHERE prev_hi > lo) AS across_files
+FROM (SELECT r, lag(r) OVER (PARTITION BY filename ORDER BY file_row_number) AS prev_r FROM query_table(ranked))
+
+# A sorted file at the target size that overlaps nothing is kept. A big file that is not sorted is rewritten, together
+# with the small sorted files next to it in key order, here NULL and the keys above it in descending order.
+statement ok
+CREATE TABLE big(k INT, v VARCHAR);
+INSERT INTO big SELECT 10000 + (j * 7) % 3000, md5(j::VARCHAR) FROM range(0, 3000) r(j);
+ALTER TABLE big SET SORTED BY (k DESC NULLS FIRST);
+INSERT INTO big SELECT (j * 7) % 3000, md5(j::VARCHAR) FROM range(0, 3000) r(j);
+CREATE TEMP TABLE big_sorted AS SELECT data_file_id FROM live_files('big');
+INSERT INTO big SELECT 20000 + j, md5(j::VARCHAR) FROM range(0, 10) r(j);
+INSERT INTO big SELECT NULL, md5(j::VARCHAR) FROM range(0, 10) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'big', global_sort => true);
+
+query IIII
+SELECT count(*), count(*) FILTER (data_file_id IN (FROM big_sorted)), count(DISTINCT write_id), bool_and(sort_id IS NOT DISTINCT FROM current_sort_id('big'))
+FROM live_files('big')
+----
+4	2	2	true
+
+statement ok
+CREATE TEMP VIEW big_ranked AS
+SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY k DESC NULLS FIRST) AS r FROM big
+
+query II
+FROM out_of_order('big_ranked')
+----
+0	0
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'big', global_sort => true)
+----
+
+# a map key ends the prefix: two writes whose files share a boundary value of the prefix are sorted together, as the
+# order of their rows with that value depends on the map
+statement ok
+CREATE TABLE mp(a INT, m MAP(VARCHAR, VARCHAR), b INT);
+ALTER TABLE mp SET SORTED BY (a, m, b);
+INSERT INTO mp SELECT j % 6, map {'k': (j % 3)::VARCHAR}, j FROM range(0, 3000) r(j);
+INSERT INTO mp SELECT 5 + j % 5, map {'k': (j % 4)::VARCHAR}, j FROM range(0, 3000) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'mp', global_sort => true);
+CREATE TEMP VIEW mp_ranked AS SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY a, m, b) AS r FROM mp;
+
+query II
+SELECT count(*), count(DISTINCT write_id) FROM live_files('mp')
+----
+3	1
+
+query II
+FROM out_of_order('mp_ranked')
+----
+0	0
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'mp', global_sort => true)
+----
+
+# With more than one sort key, the files of a global sort share boundary values. New data that overlaps one of them
+# makes it undecided against its neighbours once it is rewritten, so the whole write is sorted again in one call.
+statement ok
+CREATE TABLE chain(a INT, b INT);
+ALTER TABLE chain SET SORTED BY (a, b);
+INSERT INTO chain SELECT j % 40, j * 2 FROM range(0, 4000) r(j);
+INSERT INTO chain SELECT j % 40, j * 2 + 1 FROM range(0, 4000) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'chain', global_sort => true);
+CREATE TEMP TABLE chain_before AS SELECT data_file_id FROM live_files('chain');
+INSERT INTO chain SELECT 25, j FROM range(0, 10) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'chain', global_sort => true);
+
+query III
+SELECT count(*), count(*) FILTER (data_file_id IN (FROM chain_before)), count(DISTINCT write_id) FROM live_files('chain')
+----
+4	0	1
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'chain', global_sort => true)
+----
+
+# with a single sort key, rows on a shared boundary value are in sort order in any order, so only the file that the
+# new data overlaps is rewritten
+statement ok
+CREATE TABLE single(k INT);
+ALTER TABLE single SET SORTED BY (k);
+INSERT INTO single SELECT (j * 2) // 3 FROM range(0, 4000) r(j);
+INSERT INTO single SELECT (j * 2 + 1) // 3 FROM range(0, 4000) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'single', global_sort => true);
+CREATE TEMP TABLE single_before AS SELECT data_file_id FROM live_files('single');
+
+query I
+SELECT count(*) FROM (SELECT lo, lag(hi) OVER (ORDER BY lo) AS prev_hi FROM (SELECT min(k) AS lo, max(k) AS hi FROM single GROUP BY filename)) WHERE prev_hi = lo
+----
+2
+
+statement ok
+INSERT INTO single SELECT 1000 + j FROM range(0, 10) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'single', global_sort => true);
+
+query I
+SELECT count(*) FROM live_files('single') WHERE data_file_id IN (FROM single_before)
+----
+3
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'single', global_sort => true)
+----
+
+# Files of a single key that holds the same single value can be read in any order. The small file is sorted with the
+# others before the big files of that value, as the sort writes its last rows into a small file of that value too.
+statement ok
+CREATE TABLE ties(k INT, v VARCHAR);
+ALTER TABLE ties SET SORTED BY (k);
+INSERT INTO ties SELECT j % 5, md5(j::VARCHAR) FROM range(0, 2000) r(j);
+INSERT INTO ties SELECT CASE WHEN j < 48 THEN 0 ELSE 5 END, md5(j::VARCHAR) FROM range(0, 108) r(j);
+INSERT INTO ties SELECT 5, md5(j::VARCHAR) FROM range(0, 3000) r(j);
+CREATE TEMP TABLE ties_big AS SELECT data_file_id FROM live_files('ties') WHERE record_count >= 952;
+INSERT INTO ties SELECT 5, md5(j::VARCHAR) FROM range(0, 10) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'ties', global_sort => true);
+
+query II
+SELECT count(*), count(*) FILTER (data_file_id IN (FROM ties_big)) FROM live_files('ties')
+----
+4	2
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'ties', global_sort => true)
+----
+
+# Each small file has a single value of a, so the bounds of b keep it apart from the big file with a = 5. The file
+# they are merged into holds two values of a, its bounds say nothing about b, so the big file is sorted with them.
+statement ok
+CREATE TABLE coarse(a INT, b INT, v VARCHAR);
+ALTER TABLE coarse SET SORTED BY (a, b);
+INSERT INTO coarse SELECT 5, 10 + j % 11, md5(j::VARCHAR) FROM range(0, 3000) r(j);
+INSERT INTO coarse SELECT 4, j, md5(j::VARCHAR) FROM range(0, 10) r(j);
+INSERT INTO coarse SELECT 5, j, md5(j::VARCHAR) FROM range(0, 6) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'coarse', global_sort => true);
+
+query II
+SELECT count(*), count(DISTINCT write_id) FROM live_files('coarse')
+----
+2	1
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'coarse', global_sort => true)
+----
+
+# Schema versions that cannot be merged with each other are sorted separately. The old file with keys 5 to 35 lies
+# between the two new small files, but as it is sorted in the same call, it does not keep them apart: the sort writes
+# the old keys up to 9 and from 31 into separate files, so the next call would merge the new files.
+statement ok
+CREATE TABLE versions(k INT, v VARCHAR);
+ALTER TABLE versions SET SORTED BY (k);
+INSERT INTO versions SELECT CASE WHEN j < 1500 THEN 5 + j % 5 ELSE 31 + j % 5 END, md5(j::VARCHAR) FROM range(0, 1505) r(j);
+INSERT INTO versions SELECT 5 + j % 5, md5(j::VARCHAR) FROM range(0, 548) r(j);
+ALTER TABLE versions RENAME v TO w;
+SET VARIABLE first_new_row = (SELECT count(*) FROM versions);
+INSERT INTO versions SELECT j, md5(j::VARCHAR) FROM range(0, 11) r(j);
+INSERT INTO versions SELECT 30 + j, md5(j::VARCHAR) FROM range(0, 11) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'versions', global_sort => true);
+CREATE TEMP VIEW versions_ranked AS
+SELECT filename, file_row_number, rowid >= getvariable('first_new_row') AS part, k AS r FROM versions;
+
+query II
+SELECT count(*), count(*) FILTER (lo < getvariable('first_new_row') AND hi >= getvariable('first_new_row'))
+FROM (SELECT min(rowid) AS lo, max(rowid) AS hi FROM versions GROUP BY filename)
+----
+3	0
+
+query II
+FROM out_of_order('versions_ranked')
+----
+0	0
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'versions', global_sort => true)
+----
+
+# A file with deletes is not merged, and a merge does not grow over it. Once its deletes are rewritten, it is sorted
+# with the files it overlaps.
+statement ok
+CREATE TABLE deleted(k INT);
+ALTER TABLE deleted SET SORTED BY (k);
+INSERT INTO deleted SELECT j FROM range(0, 100) r(j);
+INSERT INTO deleted SELECT 50 + j FROM range(0, 100) r(j);
+INSERT INTO deleted SELECT 200 + j FROM range(0, 10) r(j);
+DELETE FROM deleted WHERE k = 120;
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'deleted', global_sort => true)
+----
+
+statement ok
+CALL ducklake_rewrite_data_files('dl', 'deleted', delete_threshold => 0)
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'deleted', global_sort => true)
+----
+main	deleted	3	1
+
+# a rewritten file keeps the rowids of its rows and the snapshots they were written in, also when it is rewritten alone
+statement ok
+CREATE TABLE tt(k INT);
+INSERT INTO tt SELECT (j * 7) % 100 FROM range(0, 100) r(j);
+SET VARIABLE first_insert = (SELECT max(snapshot_id) FROM dl.snapshots());
+INSERT INTO tt SELECT (j * 7) % 100 + 50 FROM range(0, 100) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'tt');
+ALTER TABLE tt SET SORTED BY (k);
+CREATE TEMP TABLE tt_before AS SELECT rowid, k FROM tt;
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'tt', global_sort => true)
+----
+main	tt	1	1
+
+query I
+SELECT count(*) FROM (FROM tt_before EXCEPT ALL SELECT rowid, k FROM tt UNION ALL (SELECT rowid, k FROM tt EXCEPT ALL FROM tt_before))
+----
+0
+
+query II
+SELECT count(*), sum(k) FROM tt AT (VERSION => getvariable('first_insert'))
+----
+100	4950
+
+# The statistics of a float column hold no minimum and maximum when a row group holds only NaN, or when a Parquet
+# writer leaves them out for NaN. Such a file can hold any key: the added file is sorted with the file it overlaps,
+# and the file of only NaN that the sort writes does not make the next call rewrite it again.
+statement ok
+CREATE TABLE nan(f DOUBLE);
+ALTER TABLE nan SET SORTED BY (f);
+INSERT INTO nan SELECT 4 + j / 50 FROM range(0, 100) r(j);
+COPY (SELECT CASE WHEN j % 2 = 0 THEN 'nan'::DOUBLE ELSE j END AS f FROM range(0, 10) r(j)) TO '{DATA_PATH}/global_sort_nan.parquet';
+CALL ducklake_add_data_files('dl', 'nan', '{DATA_PATH}/global_sort_nan.parquet');
+INSERT INTO nan SELECT CASE WHEN j < 2500 THEN 'nan'::DOUBLE ELSE j END FROM range(0, 3000) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'nan', global_sort => true);
+
+query III
+SELECT count(*), count(DISTINCT write_id), count(*) FILTER (s.min_value IS NULL)
+FROM live_files('nan') f JOIN __ducklake_metadata_dl.ducklake_file_column_stats s USING (data_file_id)
+----
+2	1	1
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'nan', global_sort => true)
+----
+
+# max_compacted_files counts each sort of overlapping files as one compaction
+statement ok
+CREATE TABLE limited(p INT, k INT);
+ALTER TABLE limited SET PARTITIONED BY (p);
+ALTER TABLE limited SET SORTED BY (k);
+INSERT INTO limited SELECT j % 2, (j * 7) % 1000 FROM range(0, 400) r(j);
+INSERT INTO limited SELECT j % 2, (j * 7 + 1) % 1000 FROM range(0, 400) r(j);
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'limited', global_sort => true, max_compacted_files => 1)
+----
+main	limited	2	1
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'limited', global_sort => true)
+----
+main	limited	2	1
+
+# a table that cannot be sorted across its files is an error when the call names it
+statement ok
+CREATE TABLE blocked(ts TIMESTAMPTZ, t TIMESTAMP, "Ts Col" TIMESTAMP, s STRUCT(a INT), b BLOB, k INT)
+
+statement error
+CALL ducklake_merge_adjacent_files('dl', 'blocked', global_sort => true)
+----
+Cannot sort table blocked across its files: it has no sort order; set one with ALTER TABLE ... SET SORTED BY
+
+statement error
+ALTER TABLE blocked SET SORTED BY (date_trunc('hour', ts));
+CALL ducklake_merge_adjacent_files('dl', 'blocked', global_sort => true);
+----
+`date_trunc('hour', ts)` is an SQL expression, not a sort key; `epoch_hour(ts)` is a sort key, but it truncates in UTC, while date_trunc truncates a TIMESTAMP WITH TIME ZONE in the session time zone
+
+statement error
+ALTER TABLE blocked SET SORTED BY (date_trunc('day', t));
+CALL ducklake_merge_adjacent_files('dl', 'blocked', global_sort => true);
+----
+`date_trunc('day', t)` is an SQL expression, not a sort key; use `epoch_day(t)`
+
+statement error
+ALTER TABLE blocked SET SORTED BY (month("Ts Col"));
+CALL ducklake_merge_adjacent_files('dl', 'blocked', global_sort => true);
+----
+`"month"("Ts Col")` does not keep the order of its column; use `epoch_month("Ts Col")`
+
+statement error
+ALTER TABLE blocked SET SORTED BY (bucket(4, k));
+CALL ducklake_merge_adjacent_files('dl', 'blocked', global_sort => true);
+----
+`bucket(4, k)` does not keep the order of its column
+
+statement error
+ALTER TABLE blocked SET SORTED BY (s);
+CALL ducklake_merge_adjacent_files('dl', 'blocked', global_sort => true);
+----
+column s of type STRUCT(a INTEGER) cannot be a sort key
+
+statement error
+ALTER TABLE blocked SET SORTED BY (b);
+CALL ducklake_merge_adjacent_files('dl', 'blocked', global_sort => true);
+----
+the minimum and maximum in the file statistics of column b of type BLOB are not in sort order
+
+# the file statistics of a HUGEINT and a UHUGEINT key hold their bounds beyond 64 bits, so the table is sorted across
+# its files
+statement ok
+CREATE TABLE huge(h HUGEINT, v VARCHAR);
+ALTER TABLE huge SET SORTED BY (h);
+INSERT INTO huge SELECT 18446744073709551616 * ((j * 7) % 3000 - 1500), md5(j::VARCHAR) FROM range(0, 3000) r(j);
+INSERT INTO huge SELECT 18446744073709551616 * ((j * 11) % 3000 - 1500) + 1, md5(j::VARCHAR) FROM range(0, 3000) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'huge', global_sort => true);
+CREATE TEMP VIEW huge_ranked AS SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY h) AS r FROM huge;
+
+query III
+SELECT count(*) > 2, count(DISTINCT write_id), bool_and(sort_id IS NOT DISTINCT FROM current_sort_id('huge'))
+FROM live_files('huge')
+----
+true	1	true
+
+query II
+FROM out_of_order('huge_ranked')
+----
+0	0
+
+statement ok
+CREATE TABLE uhuge(h UHUGEINT, v VARCHAR);
+ALTER TABLE uhuge SET SORTED BY (h);
+INSERT INTO uhuge SELECT 18446744073709551616 * ((j * 7) % 3000), md5(j::VARCHAR) FROM range(0, 3000) r(j);
+INSERT INTO uhuge SELECT 18446744073709551616 * ((j * 11) % 3000) + 1, md5(j::VARCHAR) FROM range(0, 3000) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'uhuge', global_sort => true);
+CREATE TEMP VIEW uhuge_ranked AS SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY h) AS r FROM uhuge;
+
+query III
+SELECT count(*) > 2, count(DISTINCT write_id), bool_and(sort_id IS NOT DISTINCT FROM current_sort_id('uhuge'))
+FROM live_files('uhuge')
+----
+true	1	true
+
+query II
+FROM out_of_order('uhuge_ranked')
+----
+0	0
+
+# The values of a list or map key that were widened since files were written are cast by position, so the files are
+# sorted in the latest type of the key, by a plain merge too, and they keep the sort.
+statement ok
+CREATE TABLE widened(a INT, l INT[], m MAP(VARCHAR, INT));
+ALTER TABLE widened SET SORTED BY (a, l, m);
+INSERT INTO widened SELECT j % 5, [j % 7], map {'k': j % 3} FROM range(0, 100) r(j);
+INSERT INTO widened SELECT j % 5, [j % 7], map {'k': j % 3} FROM range(0, 100) r(j);
+ALTER TABLE widened ALTER l TYPE BIGINT[];
+ALTER TABLE widened ALTER m TYPE MAP(VARCHAR, BIGINT);
+CALL ducklake_merge_adjacent_files('dl', 'widened');
+INSERT INTO widened SELECT j % 5, [j % 7], map {'k': j % 3} FROM range(0, 100) r(j);
+INSERT INTO widened SELECT j % 5, [j % 7], map {'k': j % 3} FROM range(0, 100) r(j);
+CALL ducklake_merge_adjacent_files('dl', 'widened', global_sort => true);
+
+query II
+SELECT count(*), bool_and(sort_id IS NOT DISTINCT FROM current_sort_id('widened')) FROM live_files('widened')
+----
+2	true
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'widened', global_sort => true)
+----
+
+# files of a schema version that the sort cannot be evaluated on, here a bucket of a struct that gained a field since
+statement ok
+CREATE TABLE skipped(p INT, a INT, st STRUCT(x INT));
+ALTER TABLE skipped SET PARTITIONED BY (p);
+ALTER TABLE skipped SET SORTED BY (a, bucket(4, st));
+INSERT INTO skipped SELECT j % 10, j % 5, {'x': j} FROM range(0, 100) r(j);
+INSERT INTO skipped SELECT j % 10, j % 5, {'x': j} FROM range(0, 100) r(j);
+ALTER TABLE skipped ADD COLUMN st.y INT;
+INSERT INTO skipped SELECT 10, j % 5, {'x': j, 'y': j} FROM range(0, 100) r(j);
+INSERT INTO skipped SELECT 10, j % 5, {'x': j, 'y': j} FROM range(0, 100) r(j);
+INSERT INTO blocked (k) VALUES (1), (2);
+INSERT INTO blocked (k) VALUES (3);
+
+# A call on all tables merges a table that cannot be sorted as without the option. It leaves files that cannot be
+# sorted as they are, which does not count as a compaction, and sorts the others.
+query IIII rowsort
+CALL ducklake_merge_adjacent_files('dl', global_sort => true, max_compacted_files => 1)
+----
+main	blocked	2	1
+main	skipped	2	1
+
+query II
+SELECT count(DISTINCT filename) FILTER (p < 10), count(DISTINCT filename) FILTER (p = 10) FROM skipped
+----
+20	1
+
+# the target case: metrics partitioned by day and sorted by service, metric, hour, attributes and time
+statement ok
+CREATE TABLE otel(service_name VARCHAR, metric_name VARCHAR, timestamp TIMESTAMP, attributes MAP(VARCHAR, VARCHAR), value DOUBLE);
+ALTER TABLE otel SET PARTITIONED BY (year(timestamp), month(timestamp), day(timestamp));
+ALTER TABLE otel SET SORTED BY (service_name, metric_name, epoch_hour(timestamp), attributes, timestamp);
+CREATE TEMP VIEW otel_ranked AS
+SELECT filename, file_row_number, timestamp::DATE AS part,
+	dense_rank() OVER (ORDER BY service_name, metric_name, floor(epoch(timestamp) / 3600), attributes, timestamp) AS r
+FROM otel;
+
+loop i 0 4
+
+statement ok
+INSERT INTO otel SELECT 'service' || (j % 3), 'metric' || (j % 4), TIMESTAMP '2024-01-01' + INTERVAL (j % 3) DAY + INTERVAL ((j * 7 + {i}) % 1440) MINUTE, map {'host': 'h' || (j % 5)}, j FROM range(0, 6000) r(j)
+
+endloop
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'otel', global_sort => true)
+
+query III
+SELECT count(*), count(DISTINCT write_id), bool_and(sort_id IS NOT DISTINCT FROM current_sort_id('otel')) FROM live_files('otel')
+----
+12	3	true
+
+query II
+FROM out_of_order('otel_ranked')
+----
+0	0
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'otel', global_sort => true)
+----
+
+# a catalog before DuckLake 2.0 does not record how its files are sorted
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/{BASE_TEST_NAME}_v11.db' AS old (DATA_PATH '{DATA_PATH}/global_sort_v11', DUCKLAKE_VERSION '1.1')
+
+statement error
+CALL ducklake_merge_adjacent_files('old', global_sort => true)
+----
+The global_sort option needs a DuckLake 2.0 catalog, which records how each data file is sorted; attach the catalog with AUTOMATIC_MIGRATION TRUE to migrate it
+
+# a call over the whole catalog also sorts a table that has a single file that is not sorted
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/{BASE_TEST_NAME}_wide.db' AS wide (DATA_PATH '{DATA_PATH}/global_sort_wide', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE wide.single(k INT);
+INSERT INTO wide.single SELECT (j * 7) % 100 FROM range(0, 100) r(j);
+ALTER TABLE wide.single SET SORTED BY (k);
+CREATE TABLE wide.pair(k INT);
+ALTER TABLE wide.pair SET SORTED BY (k);
+INSERT INTO wide.pair SELECT j FROM range(0, 50) r(j);
+INSERT INTO wide.pair SELECT j FROM range(25, 75) r(j);
+
+query IIII
+SELECT * FROM ducklake_merge_adjacent_files('wide', global_sort => true) ORDER BY ALL
+----
+main	pair	2	1
+main	single	1	1
+
+query I
+SELECT list(k ORDER BY file_row_number) = list(k ORDER BY k) FROM wide.single
+----
+true
