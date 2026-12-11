@@ -19,7 +19,12 @@ struct BoundOrderByNode;
 
 struct DuckLakeSort {
 	idx_t sort_id = 0;
+	//! The id the data files of this transaction reference, see CommitSpecId
+	optional_idx local_sort_id;
 	vector<DuckLakeSortFieldInfo> fields;
+
+	//! The id a file sorted by this spec records, invalid when a skipped field leaves the file only partially sorted
+	optional_idx WrittenSortId() const;
 
 	//! Build a SQL ORDER BY clause from the bound sort orders, mapping inlined columns
 	static string BuildSortOrderSQL(ClientContext &context, const vector<BoundOrderByNode> &orders,

@@ -1,0 +1,74 @@
+# name: test/sql/migration/v20_data_file_order_migration.test
+# description: a 2.0-dev1 catalog without the columns that record the order of the data files gains them in a migration
+# group: [migration]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
+    DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE dl.t (i INTEGER)
+
+statement ok
+ALTER TABLE dl.t SET SORTED BY (i)
+
+statement ok
+INSERT INTO dl.t VALUES (2), (1)
+
+# the catalog of a build that writes 2.0-dev1 without these columns
+statement ok
+ALTER TABLE meta.ducklake_data_file DROP COLUMN sort_id
+
+statement ok
+DETACH dl
+
+statement error
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta')
+----
+the catalog lacks the column sort_id of ducklake_data_file
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
+    AUTOMATIC_MIGRATION TRUE, DATA_INLINING_ROW_LIMIT 0)
+
+# the files written before the migration have an unknown order
+query II
+SELECT count(*), count(sort_id) FROM meta.ducklake_data_file
+----
+1	0
+
+statement ok
+INSERT INTO dl.t VALUES (4), (3)
+
+query II
+SELECT count(*), count(sort_id) FROM meta.ducklake_data_file
+----
+2	1
+
+query I
+SELECT i FROM dl.t ORDER BY i
+----
+1
+2
+3
+4
+
+statement ok
+DETACH dl
+
+# the migrated catalog attaches without a migration
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta')
+
+query I
+SELECT count(*) FROM dl.t
+----
+4
