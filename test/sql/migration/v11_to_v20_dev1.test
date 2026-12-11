@@ -79,6 +79,14 @@ CREATE TABLE dl.expression_keys(a INTEGER)
 statement ok
 ALTER TABLE dl.expression_keys SET SORTED BY (a + 1, a)
 
+# ORDER BY does not compare an interval by its stored value, and adding or dropping a struct field changes the order of the struct, so neither is a key
+# the migration does not read the elements of a list or map, so it records neither as a key
+statement ok
+CREATE TABLE dl.type_keys(iv INTERVAL, st STRUCT(x INTEGER), l INTEGER[], m MAP(VARCHAR, INTEGER), id INTEGER)
+
+statement ok
+ALTER TABLE dl.type_keys SET SORTED BY (iv, st, l, m, bucket(8, l), id)
+
 statement ok
 DETACH dl
 
@@ -176,6 +184,12 @@ expression_keys	a	true	identity
 keys	"year"(ts)	true	year
 keys	bucket(8, a)	true	bucket(8)
 keys	renamed	true	identity
+type_keys	iv	NULL	NULL
+type_keys	st	NULL	NULL
+type_keys	l	NULL	NULL
+type_keys	m	NULL	NULL
+type_keys	bucket(8, l)	true	bucket(8)
+type_keys	id	true	identity
 
 statement ok
 INSERT INTO dl.keys VALUES (1, TIMESTAMP '2024-01-01', 'x'), (2, TIMESTAMP '2025-01-01', 'y')

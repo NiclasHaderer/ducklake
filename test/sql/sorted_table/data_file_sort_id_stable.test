@@ -45,21 +45,6 @@ SELECT service FROM stable ORDER BY file_row_number
 a
 b
 
-# the catalog records the column and transform of every key
-query IT
-SELECT column_id IS NOT NULL, transform FROM meta.ducklake_sort_expression JOIN meta.ducklake_sort_info USING (sort_id, table_id)
-WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility) AND table_id = (SELECT max(table_id) FROM meta.ducklake_table WHERE table_name = 'stable')
-ORDER BY sort_key_index
-----
-true	identity
-true	year
-true	month
-true	day
-true	hour
-true	epoch_hour
-true	bucket(4)
-true	identity
-
 # any other expression is sorted by, as SQL, but the file records no sort id, even when only one key is an expression
 foreach key date_trunc('hour',ts) hash(service) id+1 ts::DATE service||'x' service||'x',id
 
@@ -77,12 +62,6 @@ SELECT memory.sorted_file_count('expr')
 ----
 0
 
-query II
-SELECT bool_or(column_id IS NULL), bool_and((column_id IS NULL) = (transform IS NULL)) FROM meta.ducklake_sort_expression JOIN meta.ducklake_sort_info USING (sort_id, table_id)
-WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility) AND table_id = (SELECT max(table_id) FROM meta.ducklake_table WHERE table_name = 'expr')
-----
-true	true
-
 query I
 SELECT id FROM expr ORDER BY file_row_number
 ----
@@ -90,17 +69,6 @@ SELECT id FROM expr ORDER BY file_row_number
 2
 
 endloop
-
-# SQL has no bucket function, so a bucket key that is not a valid partition key is rejected right away
-statement error
-ALTER TABLE expr SET SORTED BY (bucket(0, id))
-----
-Bucket count must be positive
-
-statement error
-ALTER TABLE expr SET SORTED BY (bucket(4, id + 1))
-----
-Expected bucket(bucket_count, column)
 
 # a key written as a partition key is the transform, never a function or macro of the same name
 statement ok

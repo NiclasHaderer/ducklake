@@ -1336,6 +1336,29 @@ static bool RejectsPartitionKey(std::exception &ex) {
 	return error.Type() == ExceptionType::INVALID_INPUT || error.Type() == ExceptionType::NOT_IMPLEMENTED;
 }
 
+//! Whether a column of the type can be a sort key by itself. A key sorts by the stored value, while ORDER BY wraps
+//! TIMETZ and INTERVAL (and VARIANT, which is nested) in a comparison function (CollationBinding), so files sorted by
+//! the key would not be in the SQL order of the column. That binding cannot be asked instead, because for VARCHAR it
+//! applies the session default_collation, which keys ignore on purpose. A list or map is a key when its elements are:
+//! it has no fields, so its order never changes once a file is written. A struct never is: dropping or adding a
+//! field keeps the field id but changes the order, so files written before would wrongly share the spec. A bucket key
+//! on these types stays a key, because its hash does not depend on the order. An untyped NULL element can still be
+//! retyped to TIMETZ or INTERVAL.
+static bool IsColumnKeyType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return IsColumnKeyType(ListType::GetChildType(type));
+	case LogicalTypeId::MAP:
+		return IsColumnKeyType(MapType::KeyType(type)) && IsColumnKeyType(MapType::ValueType(type));
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::INTERVAL:
+	case LogicalTypeId::SQLNULL:
+		return false;
+	default:
+		return !type.IsNested();
+	}
+}
+
 optional<DuckLakePartitionField> DuckLakeTableEntry::GetSortKey(
     optional_ptr<ClientContext> context, ParsedExpression &expr,
     const std::function<optional<pair<FieldIndex, LogicalType>>(const Identifier &)> &find_column) {
@@ -1357,7 +1380,8 @@ optional<DuckLakePartitionField> DuckLakeTableEntry::GetSortKey(
 		throw;
 	}
 	auto column = find_column(column_name);
-	if (!column || column->second.id() == LogicalTypeId::SQLNULL) {
+	if (!column || column->second.id() == LogicalTypeId::SQLNULL ||
+	    (key.transform.type == DuckLakeTransformType::IDENTITY && !IsColumnKeyType(column->second))) {
 		return nullopt;
 	}
 	key.field_id = column->first;
@@ -1406,17 +1430,6 @@ unique_ptr<DuckLakeSort> DuckLakeTableEntry::BuildSortData(ClientContext &contex
 		// older catalogs cannot store the key, so the spec would mean something else once it is read back
 		if (transaction.GetCatalog().SupportsSortKeyColumns()) {
 			sort_field.key = GetSortKey(&context, *order_node.expression, find_column);
-			auto &expr = *order_node.expression;
-			if (!sort_field.key && expr.GetExpressionType() == ExpressionType::FUNCTION &&
-			    expr.Cast<FunctionExpression>().GetQualifiedName().Schema().empty() &&
-			    expr.Cast<FunctionExpression>().GetQualifiedName().Catalog().empty() &&
-			    StringUtil::CIEquals(expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName(), "bucket")) {
-				// SQL has no bucket function, so report why the key is not a partition key instead of every insert
-				// failing to bind it
-				auto key = GetPartitionField(transaction.GetCatalog(), columns, field_data, expr);
-				auto &column = *field_data.GetByFieldIndex(key.field_id);
-				DuckLakePartitionUtils::VerifyTransformSupportsType(context, key, column.Name(), column.Type());
-			}
 		}
 		if (sort_field.key) {
 			sort_field.key->partition_key_index = order_node_idx;
