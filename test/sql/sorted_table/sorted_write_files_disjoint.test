@@ -1,0 +1,71 @@
+# name: test/sql/sorted_table/sorted_write_files_disjoint.test
+# description: the files of one sorted write hold consecutive slices of one sort, in data_file_id order
+# group: [sorted_table]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/sorted_write_files_disjoint', METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+statement ok
+SET threads = 4
+
+statement ok
+CREATE TABLE t(k BIGINT, s VARCHAR)
+
+statement ok
+ALTER TABLE t SET SORTED BY (k)
+
+statement ok
+SET ducklake_target_file_size = '64KB'
+
+# the rows of each file of t, with the write and position of the file
+statement ok
+CREATE MACRO write_files() AS TABLE
+SELECT f.write_id, f.sort_id, f.data_file_id, min(t.k) AS min_k, max(t.k) AS max_k
+FROM t JOIN meta.ducklake_data_file f ON t.filename LIKE '%' || f.path
+GROUP BY ALL
+
+# sorted inserts of shuffled keys, each rotating over several files
+loop x 0 3
+
+statement ok
+INSERT INTO t SELECT (i * 7919 + ${x}) % 200003, repeat('x', 20) FROM range(200000) r(i)
+
+endloop
+
+query II
+SELECT min(files) > 1, sum(unsorted) FROM (SELECT count(*) AS files, count(*) FILTER (sort_id IS NULL) AS unsorted FROM write_files() GROUP BY write_id)
+----
+true	0
+
+query I
+SELECT count(*) FROM (SELECT max_k > lead(min_k) OVER (PARTITION BY write_id ORDER BY data_file_id) AS interleaves FROM write_files()) WHERE interleaves
+----
+0
+
+# a plain merge of the overlapping inserts writes one sorted stream per copy
+statement ok
+SET ducklake_target_file_size = '256KB'
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 't')
+
+query II
+SELECT max(files) > 1, sum(unsorted) FROM (SELECT count(*) AS files, count(*) FILTER (sort_id IS NULL) AS unsorted FROM write_files() GROUP BY write_id)
+----
+true	0
+
+query I
+SELECT count(*) FROM (SELECT max_k > lead(min_k) OVER (PARTITION BY write_id ORDER BY data_file_id) AS interleaves FROM write_files()) WHERE interleaves
+----
+0
