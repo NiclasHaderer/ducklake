@@ -8652,15 +8652,6 @@ static unordered_map<idx_t, T> GetChangedSpecs(const vector<T> &old_specs, const
 	return new_spec_map;
 }
 
-static bool ReplacesEqualSpec(const DuckLakePartitionInfo &spec) {
-	// a bucket column changed type, so the last spec replaces the current one even with the same fields
-	return spec.replaces_equal_spec;
-}
-
-static bool ReplacesEqualSpec(const DuckLakeSortInfo &spec) {
-	return false;
-}
-
 //! Appends the specs a commit writes and returns the tables whose current spec it ends
 template <class T, class APPEND_SPEC>
 static set<TableIndex> AppendNewSpecs(const vector<T> &existing_specs, const vector<T> &new_specs,
@@ -8679,7 +8670,7 @@ static set<TableIndex> AppendNewSpecs(const vector<T> &existing_specs, const vec
 
 	auto changed_specs = GetChangedSpecs(existing_specs, new_specs);
 	for (auto &spec : new_specs) {
-		if (ReplacesEqualSpec(spec)) {
+		if (spec.replaces_equal_spec) {
 			changed_specs[spec.table_id.index] = new_specs[last_spec_index[spec.table_id.index]];
 		}
 	}
@@ -8698,7 +8689,7 @@ static void AddUnchangedSpecIds(const vector<T> &existing_specs, const vector<T>
 	unordered_set<idx_t> replaced_tables;
 	for (idx_t i = 0; i < new_specs.size(); i++) {
 		last_spec_index[new_specs[i].table_id.index] = i;
-		if (ReplacesEqualSpec(new_specs[i])) {
+		if (new_specs[i].replaces_equal_spec) {
 			replaced_tables.insert(new_specs[i].table_id.index);
 		}
 	}
