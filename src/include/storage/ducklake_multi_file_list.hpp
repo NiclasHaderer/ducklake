@@ -126,6 +126,9 @@ private:
 	//! The set of files to read
 	mutable vector<DuckLakeFileListEntry> files;
 	mutable bool read_file_list;
+	//! Whether the list holds the files it was built from rather than the files of the table, which a list with a
+	//! filter pushed into it would read from the catalog
+	bool explicit_files;
 	//! The set of transaction-local files
 	vector<DuckLakeDataFile> transaction_local_files;
 	//! Inlined transaction-local data

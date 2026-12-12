@@ -606,6 +606,7 @@
         "test/sql/sorted_table/data_file_sort_id.test",
         "test/sql/sorted_table/data_file_sort_id_stable.test",
         "test/sql/sorted_table/global_sort.test",
+        "test/sql/sorted_table/global_sort_ranges.test",
         "test/sql/sorted_table/merge_adjacent_sort_key_ranges.test",
         "test/sql/sorted_table/sort_key_types.test",
         "test/sql/sorted_table/sort_spec_retype.test",

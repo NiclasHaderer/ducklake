@@ -20,6 +20,7 @@ namespace duckdb {
 class ClientContext;
 class DuckLakeMetadataManager;
 class DuckLakeTableEntry;
+struct DuckLakeFileKeyStats;
 
 struct DuckLakeSortPrefixKey {
 	DuckLakePartitionField key;
@@ -49,6 +50,10 @@ struct DuckLakeFileKeyRange {
 };
 
 using file_key_ranges_t = map<DataFileIndex, DuckLakeFileKeyRange>;
+
+//! The key range of rows whose key columns have these statistics, one entry per key of the prefix
+DuckLakeFileKeyRange BuildFileKeyRange(ClientContext &context, const vector<DuckLakeSortPrefixKey> &prefix,
+                                       const vector<DuckLakeFileKeyStats> &stats);
 
 //! The key ranges of every live file of the table, candidate for compaction or not, that is in the partition of one
 //! of partition_files, by that file
@@ -104,5 +109,23 @@ vector<vector<idx_t>> PlanGlobalSort(const vector<DuckLakeSortPrefixKey> &sort_p
                                      const vector<DuckLakeMergeFile> &files, const vector<idx_t> &group,
                                      const file_key_ranges_t &live_ranges, const set<DataFileIndex> &candidates,
                                      idx_t target_file_size);
+
+//! A row group of a file, or a whole file, with the bounds of its keys and its row count
+struct DuckLakeRowGroupBounds {
+	DuckLakeFileKeyRange range;
+	idx_t rows;
+};
+
+//! The cuts that split the rows of the row groups into ranges of about range_rows rows each, in sort order. A row is
+//! at or after a cut when its keys sort at or after the keys of the cut, up to the length of the cut, so a cut of fewer
+//! keys puts all rows that share its keys on one side. The cuts are bounds of the row groups, and the rows of a row
+//! group are taken to be spread evenly over the stretches between the cuts that its bounds can hold. A last range of
+//! less than half that size is part of the range before it. Empty when no cut is possible
+vector<vector<Value>> ChooseRangeCuts(const vector<DuckLakeSortPrefixKey> &sort_prefix,
+                                      const vector<DuckLakeRowGroupBounds> &row_groups, idx_t range_rows);
+//! Whether a file with this key range can hold a row at or after lower and before upper, an empty cut leaves its end
+//! open
+bool KeyRangeIntersects(const vector<DuckLakeSortPrefixKey> &sort_prefix, const DuckLakeFileKeyRange &range,
+                        const vector<Value> &lower, const vector<Value> &upper);
 
 } // namespace duckdb

@@ -1,6 +1,7 @@
 #include "common/parquet_file_scanner.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/multi_file/multi_file_states.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
@@ -71,6 +72,16 @@ const vector<Identifier> &ParquetFileScanner::GetNames() const {
 optional_idx ParquetFileScanner::FindColumn(const Identifier &name) const {
 	auto index = StringUtil::CIFind(return_names, name);
 	return index == DConstants::INVALID_INDEX ? optional_idx() : optional_idx(index);
+}
+
+const vector<MultiFileColumnDefinition> &ParquetFileScanner::GetFileColumns() const {
+	return bind_data->Cast<MultiFileBindData>().initial_reader->GetColumns();
+}
+
+vector<PartitionStatistics> ParquetFileScanner::GetRowGroups() const {
+	BoundTableFunction bound_function(parquet_scan);
+	GetPartitionStatsInput input(bound_function, bind_data.get());
+	return parquet_scan.get_partition_stats(context, input);
 }
 
 void ParquetFileScanner::SetFilters(unique_ptr<TableFilterSet> filters_p) {

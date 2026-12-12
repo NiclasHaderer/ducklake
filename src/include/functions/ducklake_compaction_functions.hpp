@@ -21,6 +21,7 @@
 #include "duckdb/planner/operator/logical_copy_to_file.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
 #include "storage/ducklake_compaction.hpp"
+#include "functions/ducklake_sort_ranges.hpp"
 #include "duckdb/common/multi_file/multi_file_function.hpp"
 #include "storage/ducklake_multi_file_list.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
@@ -92,16 +93,11 @@ public:
 	                  Binder &binder, TableIndex table_id, CompactionType type, uint64_t max_files,
 	                  DuckLakeMergeAdjacentOptions options, double delete_threshold);
 	void GenerateCompactions(DuckLakeTableEntry &table, vector<unique_ptr<LogicalOperator>> &compactions);
-	//! A global sort writes sorted files of the target size, and plans nothing when the sort cannot be evaluated on
-	//! the files
+	//! A global sort, which has sort ranges, sorts the rows of each range and writes them in the order of the ranges
+	//! into sorted files of the target size. It plans nothing when the sort cannot be evaluated on the files
 	unique_ptr<LogicalOperator> GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry> source_files,
-	                                                      bool bind_to_latest_schema, bool global_sort);
-	//! Sort the scan of a schema version of the table by the sort of its latest version. The scan is returned as it
-	//! is when no field of the sort is in the DuckDB dialect, or when the sort cannot be evaluated on the columns of
-	//! that version: a correlated subquery, or a column that holds a struct and changed since
-	static unique_ptr<LogicalOperator> InsertSort(Binder &binder, unique_ptr<LogicalOperator> &plan,
-	                                              DuckLakeTableEntry &table, const DuckLakeTableEntry &latest_table,
-	                                              optional_ptr<DuckLakeSort> sort_data);
+	                                                      bool bind_to_latest_schema,
+	                                                      vector<DuckLakeSortRange> sort_ranges);
 	static vector<OrderByNode> ParseSortOrders(const DuckLakeSort &sort_data);
 	//! Bind the DuckDB dialect fields of a sort against a column list + table name (works before a table entry
 	//! exists). A field written as a partition key is computed by its partition transform, any other one as SQL.

@@ -91,7 +91,8 @@
     {
       "reason": "A global sort needs the sort and write of each data file, which DuckLake 2.0 records, and is an error on a catalog pinned to 1.0",
       "paths": [
-        "test/sql/sorted_table/global_sort.test"
+        "test/sql/sorted_table/global_sort.test",
+        "test/sql/sorted_table/global_sort_ranges.test"
       ]
     },
     {
