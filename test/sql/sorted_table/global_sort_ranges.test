@@ -1,0 +1,353 @@
+# name: test/sql/sorted_table/global_sort_ranges.test
+# description: a global sort whose rows a sort cannot hold in the memory limit sorts them in key ranges, cut at the bounds of the row groups of the files, and writes the files that one sort of all rows would write
+# group: [sorted_table]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/global_sort_ranges', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+# The sorts below run under a memory limit of 32MB, which leaves too little room for many threads. Each insert writes
+# one file over all its keys, so a range can only be cut at the bounds of the row groups of a file.
+statement ok
+SET threads = 4;
+CALL dl.set_option('parquet_row_group_size', 1000);
+CALL dl.set_option('target_file_size', '4MB');
+CALL enable_logging(level => 'debug');
+
+# The most ranges and row groups read by a global sort of a table since the logs were truncated
+statement ok
+CREATE TEMP MACRO ranges_of(name) AS TABLE
+SELECT max(regexp_extract(message, '(\d+) range\(s\)', 1)::INT) AS ranges,
+	max(regexp_extract(message, '(\d+) row group\(s\)', 1)::INT) AS row_groups
+FROM duckdb_logs WHERE message LIKE 'DuckLake global sort of table ' || name || ':%';
+
+# Counts the rows that a view of the table, with its rowids, holds in one of the tables but not the other
+statement ok
+CREATE TEMP MACRO changed_rows(before, after) AS TABLE
+SELECT count(*) FROM (
+	FROM query_table(before) EXCEPT ALL FROM query_table(after)
+	UNION ALL
+	(FROM query_table(after) EXCEPT ALL FROM query_table(before)));
+
+# Reads a view of filename, file_row_number, part and r, the rank of the row in the full sort order. Counts the rows of
+# a file that are out of order, and the files of a part whose ranks overlap the files before them.
+statement ok
+CREATE TEMP MACRO out_of_order(ranked) AS TABLE
+SELECT count(*) FILTER (prev_r > r) AS in_files, (
+	SELECT count(*) FROM (
+		SELECT lo, lag(hi) OVER (PARTITION BY part ORDER BY lo, hi) AS prev_hi
+		FROM (SELECT min(part) AS part, min(r) AS lo, max(r) AS hi FROM query_table(ranked) GROUP BY filename))
+	WHERE prev_hi > lo) AS across_files
+FROM (SELECT r, lag(r) OVER (PARTITION BY filename ORDER BY file_row_number) AS prev_r FROM query_table(ranked))
+
+# A sort that fits in the memory limit sorts all rows at once and reads no row group of the files: the 90000 rows take
+# about 80 bytes each, which a sort holds in 15MB
+statement ok
+CREATE TABLE fits(k BIGINT, v VARCHAR);
+ALTER TABLE fits SET SORTED BY (k);
+INSERT INTO fits SELECT (j * 7919) % 30000, md5(j::VARCHAR) FROM range(0, 30000) r(j);
+INSERT INTO fits SELECT (j * 7907) % 30000, md5(j::VARCHAR) FROM range(0, 30000) r(j);
+INSERT INTO fits SELECT (j * 7901) % 30000, md5(j::VARCHAR) FROM range(0, 30000) r(j);
+CALL truncate_duckdb_logs();
+SET memory_limit = '32MB';
+CALL ducklake_merge_adjacent_files('dl', 'fits', global_sort => true);
+RESET memory_limit;
+
+query II
+SELECT ranges, row_groups FROM ranges_of('fits')
+----
+1	0
+
+# So does a sort of many files of a few rows each, measured by the bytes of their rows rather than of the vectors that
+# hold them
+statement ok
+CREATE TABLE tiny(k BIGINT, v VARCHAR);
+ALTER TABLE tiny SET SORTED BY (k);
+
+loop i 0 300
+
+statement ok
+INSERT INTO tiny SELECT j * 1000 + {i}, md5(j::VARCHAR) FROM range(0, 5) r(j)
+
+endloop
+
+statement ok
+CALL truncate_duckdb_logs();
+SET memory_limit = '16MB';
+CALL ducklake_merge_adjacent_files('dl', 'tiny', global_sort => true);
+RESET memory_limit;
+
+query II
+SELECT ranges, row_groups FROM ranges_of('tiny')
+----
+1	0
+
+# Three writes over all keys, each sorted by itself, are sorted in several ranges and written by one copy in the order
+# of the ranges. Read file by file in key order, the table holds its rows in the order of one sort of all of them.
+statement ok
+CREATE TABLE t(k BIGINT, v VARCHAR);
+ALTER TABLE t SET SORTED BY (k);
+INSERT INTO t SELECT (j * 7919) % 100000, md5(j::VARCHAR) FROM range(0, 100000) r(j);
+INSERT INTO t SELECT (j * 7907) % 100000, md5(j::VARCHAR) FROM range(0, 100000) r(j);
+INSERT INTO t SELECT (j * 7901) % 100000, md5(j::VARCHAR) FROM range(0, 100000) r(j);
+CREATE TEMP VIEW t_rows AS SELECT rowid AS r, k, v FROM t;
+CREATE TEMP TABLE t_before AS FROM t_rows;
+CALL truncate_duckdb_logs();
+SET memory_limit = '32MB';
+CALL dl.set_option('target_file_size', '256KB');
+CALL ducklake_merge_adjacent_files('dl', 't', global_sort => true);
+CALL dl.set_option('target_file_size', '4MB');
+RESET memory_limit;
+
+query II
+SELECT ranges > 2, (SELECT count(DISTINCT filename) > 1 FROM t) FROM ranges_of('t')
+----
+true	true
+
+query I
+SELECT count(*) FROM (
+	SELECT k, row_number() OVER (ORDER BY lo, hi, filename, file_row_number) AS pos
+	FROM (SELECT k, filename, file_row_number, min(k) OVER w AS lo, max(k) OVER w AS hi FROM t WINDOW w AS (PARTITION BY filename))) a
+JOIN (SELECT k, row_number() OVER (ORDER BY k) AS pos FROM t) b USING (pos)
+WHERE a.k <> b.k
+----
+0
+
+query I
+FROM changed_rows('t_before', 't_rows')
+----
+0
+
+# A write in random order whose every row group holds the smallest and the largest key, and a small sorted write that
+# gives the cuts: the scan of every range would read nearly all rows, so the sort is not cut
+statement ok
+CREATE TABLE u(k BIGINT, v VARCHAR);
+ALTER TABLE u SET SORTED BY (k);
+CALL dl.set_option('sort_on_insert', 'false');
+INSERT INTO u SELECT CASE j % 1000 WHEN 0 THEN 0 WHEN 1 THEN 99999 ELSE hash(j) % 100000 END, md5(j::VARCHAR) FROM range(0, 300000) r(j) ORDER BY j;
+CALL dl.set_option('sort_on_insert', 'true');
+INSERT INTO u SELECT 40000 + j, md5(j::VARCHAR) FROM range(0, 10000) r(j);
+CREATE TEMP VIEW u_rows AS SELECT rowid AS r, k, v FROM u;
+CREATE TEMP TABLE u_before AS FROM u_rows;
+CREATE TEMP VIEW u_ranked AS SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY k) AS r FROM u;
+CALL truncate_duckdb_logs();
+SET memory_limit = '32MB';
+CALL ducklake_merge_adjacent_files('dl', 'u', global_sort => true);
+RESET memory_limit;
+
+query IIII
+SELECT ranges, row_groups > 0, (FROM changed_rows('u_before', 'u_rows')), (SELECT in_files + across_files FROM out_of_order('u_ranked'))
+FROM ranges_of('u')
+----
+1	true	0	0
+
+# Long strings of a few values take little room in the files, which store each value once, and as much in a sort as
+# distinct ones: the 100000 rows take more than 400 bytes each, which do not fit
+statement ok
+CREATE TABLE rep(k BIGINT, v VARCHAR);
+ALTER TABLE rep SET SORTED BY (k);
+INSERT INTO rep SELECT (j * 7919) % 50000, repeat(chr(65 + (j % 10)::INT), 401) FROM range(0, 50000) r(j);
+INSERT INTO rep SELECT (k * 7907) % 50000, v FROM rep;
+CREATE TEMP VIEW rep_rows AS SELECT rowid AS r, k, v FROM rep;
+CREATE TEMP TABLE rep_before AS FROM rep_rows;
+CREATE TEMP VIEW rep_ranked AS SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY k) AS r FROM rep;
+CALL truncate_duckdb_logs();
+SET memory_limit = '32MB';
+CALL ducklake_merge_adjacent_files('dl', 'rep', global_sort => true);
+RESET memory_limit;
+
+query III
+SELECT ranges > 2, (FROM changed_rows('rep_before', 'rep_rows')), (SELECT in_files + across_files FROM out_of_order('rep_ranked'))
+FROM ranges_of('rep')
+----
+true	0	0
+
+# NULL keys sort first: the NULL rows of a key are cut by the key after it, and the cut of a NULL key keeps the rows
+# with a value out of the ranges between such cuts
+statement ok
+CREATE TABLE nf(k INT, v INT, s VARCHAR);
+ALTER TABLE nf SET SORTED BY (k NULLS FIRST, v);
+INSERT INTO nf SELECT CASE WHEN j % 3 = 0 THEN NULL ELSE j % 5000 END, j, md5(j::VARCHAR) FROM range(0, 100000) r(j);
+INSERT INTO nf SELECT CASE WHEN j % 3 = 1 THEN NULL ELSE j % 7000 END, j, md5(j::VARCHAR) FROM range(0, 100000) r(j);
+INSERT INTO nf SELECT CASE WHEN j % 3 = 2 THEN NULL ELSE j % 3000 END, j, md5(j::VARCHAR) FROM range(0, 100000) r(j);
+CREATE TEMP VIEW nf_rows AS SELECT rowid AS r, k, v, s FROM nf;
+CREATE TEMP TABLE nf_before AS FROM nf_rows;
+CREATE TEMP VIEW nf_ranked AS
+SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY k NULLS FIRST, v) AS r FROM nf;
+CALL truncate_duckdb_logs();
+SET memory_limit = '32MB';
+CALL ducklake_merge_adjacent_files('dl', 'nf', global_sort => true);
+RESET memory_limit;
+
+query III
+SELECT ranges > 2, (FROM changed_rows('nf_before', 'nf_rows')), (SELECT in_files + across_files FROM out_of_order('nf_ranked'))
+FROM ranges_of('nf')
+----
+true	0	0
+
+# a DESC key with NULLs last
+statement ok
+CREATE TABLE dn(k INT, v INT, s VARCHAR);
+ALTER TABLE dn SET SORTED BY (k DESC, v);
+INSERT INTO dn SELECT k, v, s FROM nf_before;
+INSERT INTO dn SELECT CASE WHEN j % 3 = 1 THEN NULL ELSE j % 7000 END, j, md5(j::VARCHAR) FROM range(0, 100000) r(j);
+CREATE TEMP VIEW dn_rows AS SELECT rowid AS r, k, v, s FROM dn;
+CREATE TEMP TABLE dn_before AS FROM dn_rows;
+CREATE TEMP VIEW dn_ranked AS
+SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY k DESC NULLS LAST, v) AS r FROM dn;
+CALL truncate_duckdb_logs();
+SET memory_limit = '32MB';
+CALL ducklake_merge_adjacent_files('dl', 'dn', global_sort => true);
+RESET memory_limit;
+
+query III
+SELECT ranges > 2, (FROM changed_rows('dn_before', 'dn_rows')), (SELECT in_files + across_files FROM out_of_order('dn_ranked'))
+FROM ranges_of('dn')
+----
+true	0	0
+
+# A fifth of the rows hold one key value, more than a range: all of them are on one side of every cut. The two
+# partitions hold the same keys and are sorted each by itself.
+statement ok
+CREATE TABLE dup(p INT, k INT, v VARCHAR);
+ALTER TABLE dup SET PARTITIONED BY (p);
+ALTER TABLE dup SET SORTED BY (k);
+INSERT INTO dup SELECT j % 2, CASE WHEN j % 5 = 0 THEN 500 ELSE j % 1000 END, md5(j::VARCHAR) FROM range(0, 200000) r(j);
+INSERT INTO dup SELECT j % 2, CASE WHEN j % 5 = 0 THEN 500 ELSE j % 999 END, md5(j::VARCHAR) FROM range(0, 200000) r(j);
+INSERT INTO dup SELECT j % 2, CASE WHEN j % 5 = 0 THEN 500 ELSE j % 998 END, md5(j::VARCHAR) FROM range(0, 200000) r(j);
+CREATE TEMP VIEW dup_rows AS SELECT rowid AS r, p, k, v FROM dup;
+CREATE TEMP TABLE dup_before AS FROM dup_rows;
+CREATE TEMP VIEW dup_ranked AS SELECT filename, file_row_number, p AS part, dense_rank() OVER (ORDER BY k) AS r FROM dup;
+CALL truncate_duckdb_logs();
+SET memory_limit = '32MB';
+CALL ducklake_merge_adjacent_files('dl', 'dup', global_sort => true);
+RESET memory_limit;
+
+query III
+SELECT ranges > 2, (FROM changed_rows('dup_before', 'dup_rows')), (SELECT in_files + across_files FROM out_of_order('dup_ranked'))
+FROM ranges_of('dup')
+----
+true	0	0
+
+# A transformed leading key is cut at the year of the bounds of the row groups. The year of an infinite timestamp is
+# NULL, which sorts last.
+statement ok
+CREATE TABLE ev(ts TIMESTAMP, v INT, s VARCHAR);
+ALTER TABLE ev SET SORTED BY (year(ts), v);
+INSERT INTO ev SELECT CASE WHEN j % 97 = 0 THEN 'infinity'::TIMESTAMP ELSE TIMESTAMP '1900-01-01' + INTERVAL (j % 200) YEAR END, j, md5(j::VARCHAR) FROM range(0, 100000) r(j);
+INSERT INTO ev SELECT CASE WHEN j % 89 = 0 THEN '-infinity'::TIMESTAMP ELSE TIMESTAMP '1950-06-01' + INTERVAL (j % 150) YEAR END, j, md5(j::VARCHAR) FROM range(0, 100000) r(j);
+INSERT INTO ev SELECT TIMESTAMP '1800-12-31' + INTERVAL (j % 300) YEAR, j, md5(j::VARCHAR) FROM range(0, 100000) r(j);
+CREATE TEMP VIEW ev_rows AS SELECT rowid AS r, ts, v, s FROM ev;
+CREATE TEMP TABLE ev_before AS FROM ev_rows;
+CREATE TEMP VIEW ev_ranked AS SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY year(ts), v) AS r FROM ev;
+CALL truncate_duckdb_logs();
+SET memory_limit = '32MB';
+CALL ducklake_merge_adjacent_files('dl', 'ev', global_sort => true);
+RESET memory_limit;
+
+query III
+SELECT ranges > 2, (FROM changed_rows('ev_before', 'ev_rows')), (SELECT in_files + across_files FROM out_of_order('ev_ranked'))
+FROM ranges_of('ev')
+----
+true	0	0
+
+# An added file names its columns through a name map. It holds most rows, and the one written file overlaps all its
+# keys in a single row group, so the cuts are bounds of the row groups of the added file.
+statement ok
+COPY (SELECT j % 100000 AS k, md5(j::VARCHAR) AS v FROM range(0, 300000) r(j) ORDER BY k) TO '{DATA_PATH}/global_sort_ranges_added.parquet' (ROW_GROUP_SIZE 1000);
+CREATE TABLE added(k BIGINT, v VARCHAR);
+ALTER TABLE added SET SORTED BY (k);
+CALL ducklake_add_data_files('dl', 'added', '{DATA_PATH}/global_sort_ranges_added.parquet');
+INSERT INTO added SELECT j * 200, md5(j::VARCHAR) FROM range(0, 500) r(j);
+CREATE TEMP VIEW added_rows AS SELECT rowid AS r, k, v FROM added;
+CREATE TEMP TABLE added_before AS FROM added_rows;
+CREATE TEMP VIEW added_ranked AS SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY k) AS r FROM added;
+CALL truncate_duckdb_logs();
+SET memory_limit = '32MB';
+CALL ducklake_merge_adjacent_files('dl', 'added', global_sort => true);
+RESET memory_limit;
+
+query III
+SELECT ranges > 2, (FROM changed_rows('added_before', 'added_rows')), (SELECT in_files + across_files FROM out_of_order('added_ranked'))
+FROM ranges_of('added')
+----
+true	0	0
+
+# the layout of observability data, partitioned by day and sorted by service, metric and hour, then by a map
+statement ok
+CREATE TABLE otel(service_name VARCHAR, metric_name VARCHAR, timestamp TIMESTAMP, attributes MAP(VARCHAR, VARCHAR), value DOUBLE);
+ALTER TABLE otel SET PARTITIONED BY (year(timestamp), month(timestamp), day(timestamp));
+ALTER TABLE otel SET SORTED BY (service_name, metric_name, epoch_hour(timestamp), attributes, timestamp);
+CREATE TEMP VIEW otel_rows AS SELECT rowid AS r, service_name, metric_name, timestamp, attributes::VARCHAR AS attributes, value FROM otel;
+CREATE TEMP VIEW otel_ranked AS
+SELECT filename, file_row_number, timestamp::DATE AS part,
+	dense_rank() OVER (ORDER BY service_name, metric_name, floor(epoch(timestamp) / 3600), attributes, timestamp) AS r
+FROM otel;
+
+loop i 0 4
+
+statement ok
+INSERT INTO otel SELECT 'service' || (j % 3), 'metric' || (j % 4), TIMESTAMP '2024-01-01' + INTERVAL (j % 3) DAY + INTERVAL ((j * 7 + {i}) % 1440) MINUTE, map {'host': 'h' || (j % 5)}, j FROM range(0, 180000) r(j)
+
+endloop
+
+statement ok
+CREATE TEMP TABLE otel_before AS FROM otel_rows;
+CALL truncate_duckdb_logs();
+SET memory_limit = '32MB';
+CALL ducklake_merge_adjacent_files('dl', 'otel', global_sort => true);
+RESET memory_limit;
+
+query III
+SELECT ranges > 2, (FROM changed_rows('otel_before', 'otel_rows')), (SELECT in_files + across_files FROM out_of_order('otel_ranked'))
+FROM ranges_of('otel')
+----
+true	0	0
+
+# the files of one sorted copy are kept, whatever ranges they were sorted in
+statement ok
+SET memory_limit = '32MB';
+CALL dl.set_option('target_file_size', '256KB');
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', global_sort => true)
+----
+
+statement ok
+RESET memory_limit;
+
+# writing encrypted files needs the crypto module of httpfs
+require httpfs
+
+# The footer of a file of an encrypted catalog is read with the key of the file
+statement ok
+ATTACH 'ducklake:{TEST_DIR}/{BASE_TEST_NAME}_encrypted.db' AS enc (DATA_PATH '{DATA_PATH}/global_sort_ranges_encrypted', DATA_INLINING_ROW_LIMIT 0, ENCRYPTED);
+CALL enc.set_option('parquet_row_group_size', 1000);
+CALL enc.set_option('target_file_size', '4MB');
+CREATE TABLE enc.t(k BIGINT, v VARCHAR);
+ALTER TABLE enc.t SET SORTED BY (k);
+INSERT INTO enc.t SELECT k, v FROM t_before;
+INSERT INTO enc.t SELECT k + 1, v FROM t_before;
+CREATE TEMP VIEW enc_rows AS SELECT rowid AS r, k, v FROM enc.t;
+CREATE TEMP TABLE enc_before AS FROM enc_rows;
+CREATE TEMP VIEW enc_ranked AS SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY k) AS r FROM enc.t;
+CALL truncate_duckdb_logs();
+SET memory_limit = '32MB';
+CALL ducklake_merge_adjacent_files('enc', 't', global_sort => true);
+RESET memory_limit;
+
+query III
+SELECT ranges > 2, (FROM changed_rows('enc_before', 'enc_rows')), (SELECT in_files + across_files FROM out_of_order('enc_ranked'))
+FROM ranges_of('t')
+----
+true	0	0

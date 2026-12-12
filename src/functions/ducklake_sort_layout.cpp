@@ -228,8 +228,8 @@ static int CompareUpperBounds(const vector<Value> &left, const vector<Value> &ri
 	return left.size() < right.size() ? 1 : -1;
 }
 
-static DuckLakeFileKeyRange BuildFileKeyRange(ClientContext &context, const vector<DuckLakeSortPrefixKey> &prefix,
-                                              const vector<DuckLakeFileKeyStats> &stats) {
+DuckLakeFileKeyRange BuildFileKeyRange(ClientContext &context, const vector<DuckLakeSortPrefixKey> &prefix,
+                                       const vector<DuckLakeFileKeyStats> &stats) {
 	D_ASSERT(prefix.size() == stats.size());
 	DuckLakeFileKeyRange range;
 	for (idx_t i = 0; i < prefix.size(); i++) {
@@ -599,6 +599,89 @@ vector<vector<idx_t>> PlanGlobalSort(const vector<DuckLakeSortPrefixKey> &sort_p
 		}
 	}
 	return sorts;
+}
+
+vector<vector<Value>> ChooseRangeCuts(const vector<DuckLakeSortPrefixKey> &sort_prefix,
+                                      const vector<DuckLakeRowGroupBounds> &row_groups, idx_t range_rows) {
+	auto orders = GetSortOrders(sort_prefix);
+	// Cuts are ordered as lower bounds, in the order of the rows at or after them: a cut sorts before a longer cut that
+	// starts with its keys. A range between two cuts in this order holds exactly the rows at or after the first and
+	// before the second.
+	auto before = [&](const vector<Value> &left, const vector<Value> &right) {
+		return CompareLowerBounds(left, right, orders) < 0;
+	};
+	vector<vector<Value>> candidates;
+	for (auto &row_group : row_groups) {
+		if (!row_group.range.lower.empty()) {
+			candidates.push_back(row_group.range.lower);
+			candidates.push_back(row_group.range.upper);
+		}
+	}
+	std::sort(candidates.begin(), candidates.end(), before);
+	candidates.erase(
+	    std::unique(candidates.begin(), candidates.end(),
+	                [&](const vector<Value> &left, const vector<Value> &right) { return !before(left, right); }),
+	    candidates.end());
+
+	// Stretch i holds the rows before candidate i and at or after the candidate before it. The rows of a row group are
+	// spread over the stretches from the one its lower bound starts in to the one its upper bound ends in, added up as
+	// the change of the rows per stretch from one stretch to the next.
+	vector<double> rows_change(candidates.size() + 2, 0);
+	double total_rows = 0;
+	for (auto &row_group : row_groups) {
+		idx_t first = 0;
+		idx_t last = candidates.size();
+		if (!row_group.range.lower.empty()) {
+			auto &range = row_group.range;
+			first = NumericCast<idx_t>(
+			    std::partition_point(candidates.begin(), candidates.end(),
+			                         [&](const vector<Value> &cut) { return !before(range.lower, cut); }) -
+			    candidates.begin());
+			last = NumericCast<idx_t>(std::partition_point(candidates.begin(), candidates.end(),
+			                                               [&](const vector<Value> &cut) {
+				                                               return CompareBoundTuples(range.upper, cut, orders) >= 0;
+			                                               }) -
+			                          candidates.begin());
+			last = MaxValue(first, last);
+		}
+		auto rows = static_cast<double>(row_group.rows);
+		total_rows += rows;
+		auto rows_per_stretch = rows / static_cast<double>(last - first + 1);
+		rows_change[first] += rows_per_stretch;
+		rows_change[last + 1] -= rows_per_stretch;
+	}
+
+	// A range ends at a candidate when it holds range_rows rows, or when it holds half of them and the next stretch
+	// would take it past them
+	auto limit = static_cast<double>(range_rows);
+	vector<vector<Value>> cuts;
+	double stretch_rows = rows_change[0];
+	double rows_before = 0;
+	double rows_before_cut = 0;
+	for (idx_t i = 0; i < candidates.size(); i++) {
+		rows_before += stretch_rows;
+		stretch_rows += rows_change[i + 1];
+		auto range = rows_before - rows_before_cut;
+		if (range >= limit || (range >= limit / 2 && range + stretch_rows > limit)) {
+			cuts.push_back(std::move(candidates[i]));
+			rows_before_cut = rows_before;
+		}
+	}
+	if (!cuts.empty() && total_rows - rows_before_cut < limit / 2) {
+		cuts.pop_back();
+	}
+	return cuts;
+}
+
+bool KeyRangeIntersects(const vector<DuckLakeSortPrefixKey> &sort_prefix, const DuckLakeFileKeyRange &range,
+                        const vector<Value> &lower, const vector<Value> &upper) {
+	auto orders = GetSortOrders(sort_prefix);
+	// The bounds of the file leave the keys after them open, so every row is before lower only when the upper bound
+	// sorts before it in the keys that both hold, and at or after upper only when the lower bound does as a lower bound
+	if (!lower.empty() && CompareBoundTuples(range.upper, lower, orders) < 0) {
+		return false;
+	}
+	return upper.empty() || CompareLowerBounds(range.lower, upper, orders) < 0;
 }
 
 } // namespace duckdb
