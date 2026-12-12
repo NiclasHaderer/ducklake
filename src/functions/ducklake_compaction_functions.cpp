@@ -440,6 +440,8 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 		}
 		const bool version_global_sort = global_sort && !version_prefix.empty();
 		vector<DuckLakeMergePack> packs;
+		// the key ranges of the candidates of a global sort
+		file_key_ranges_t candidate_ranges;
 		if (version_prefix.empty()) {
 			for (auto &entry : version.second) {
 				for (auto &pack : PackToTargetSize(merge_files, entry.second, target_file_size)) {
@@ -478,6 +480,15 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 				auto &sort = *version_table.GetSortData();
 				bool full_ties = sort.fields.size() == version_prefix.size();
 				for (auto &group : groups) {
+					auto &live_ranges = partition_ranges[group.partition];
+					for (auto file_idx : group.files) {
+						auto range = live_ranges.find(merge_files[file_idx].id);
+						if (range != live_ranges.end()) {
+							candidate_ranges.insert(*range);
+						}
+					}
+				}
+				for (auto &group : groups) {
 					for (auto &files_to_sort : PlanGlobalSort(
 					         version_prefix, full_ties, sort.WrittenSortId().GetIndex(), merge_files, group.files,
 					         partition_ranges[group.partition], candidate_ids, target_file_size)) {
@@ -502,8 +513,18 @@ void DuckLakeCompactor::GenerateCompactions(DuckLakeTableEntry &table,
 			for (auto file_idx : pack.files) {
 				compaction_files.push_back(std::move(files[file_idx]));
 			}
-			auto command =
-			    GenerateCompactionCommand(std::move(compaction_files), pack.bind_to_latest, version_global_sort);
+			vector<DuckLakeSortRange> sort_ranges;
+			if (version_global_sort) {
+				vector<DuckLakeFileKeyRange> file_ranges;
+				for (auto &file : compaction_files) {
+					// a candidate that a concurrent commit removed after the candidates were read has no range
+					file_ranges.push_back(candidate_ranges[file.file.id]);
+				}
+				sort_ranges =
+				    PlanSortRanges(context, transaction, version_table, version_prefix, compaction_files, file_ranges);
+			}
+			auto command = GenerateCompactionCommand(std::move(compaction_files), pack.bind_to_latest, version_prefix,
+			                                         std::move(sort_ranges));
 			if (command) {
 				compactions.push_back(std::move(command));
 			}
@@ -582,43 +603,42 @@ static bool MapSortToSchemaVersion(ClientContext &context, unique_ptr<Expression
 	return mapped;
 }
 
-unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique_ptr<LogicalOperator> &plan,
-                                                          DuckLakeTableEntry &table,
-                                                          const DuckLakeTableEntry &latest_table,
-                                                          optional_ptr<DuckLakeSort> sort_data) {
-	auto bindings = plan->GetColumnBindings();
+//! The sort of the latest table bound to the scan of a schema version of the table. Empty when no field of the sort is
+//! in the DuckDB dialect, or when the sort cannot be evaluated on the columns of that version: a correlated subquery,
+//! or a nested column that changed since
+static vector<BoundOrderByNode> BindSortToScan(Binder &binder, LogicalOperator &scan, DuckLakeTableEntry &table,
+                                               const DuckLakeTableEntry &latest_table, const DuckLakeSort &sort) {
+	auto bindings = scan.GetColumnBindings();
 	D_ASSERT(!bindings.empty());
 	auto scan_index = bindings[0].table_index;
 	// the sort refers to the latest table, an invalid one reports the same error as an insert
-	auto orders = BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(), latest_table.GetFieldData(),
-	                             latest_table.name, scan_index, *sort_data);
-	if (orders.empty()) {
-		// Then the sorts were not in the DuckDB dialect and we return the original plan
-		return std::move(plan);
+	auto orders = DuckLakeCompactor::BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(),
+	                                                latest_table.GetFieldData(), latest_table.name, scan_index, sort);
+	if (orders.empty() || ScanHasSortColumns(latest_table, table, orders, scan_index)) {
+		return orders;
 	}
-	if (!ScanHasSortColumns(latest_table, table, orders, scan_index)) {
-		for (auto &order : orders) {
-			bool correlated = false;
-			ExpressionIterator::EnumerateExpression(order.expression, [&](Expression &child) {
-				correlated = correlated || (child.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY &&
-				                            child.Cast<BoundSubqueryExpression>().IsCorrelated());
-			});
-			// a correlated subquery keeps the bindings of the latest table
-			if (correlated ||
-			    !MapSortToSchemaVersion(binder.context, order.expression, latest_table, table, scan_index)) {
-				// the sort cannot be evaluated on the columns the files were written with
-				return std::move(plan);
-			}
+	for (auto &order : orders) {
+		bool correlated = false;
+		ExpressionIterator::EnumerateExpression(order.expression, [&](Expression &child) {
+			correlated = correlated || (child.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY &&
+			                            child.Cast<BoundSubqueryExpression>().IsCorrelated());
+		});
+		// a correlated subquery keeps the bindings of the latest table
+		if (correlated || !MapSortToSchemaVersion(binder.context, order.expression, latest_table, table, scan_index)) {
+			return {};
 		}
 	}
+	return orders;
+}
 
-	// Resolve types for the input plan (could be LogicalGet or LogicalProjection)
-	plan->ResolveOperatorTypes();
-
-	// Create the LogicalOrder operator
+static unique_ptr<LogicalOperator> SortScan(Binder &binder, unique_ptr<LogicalOperator> scan,
+                                            vector<BoundOrderByNode> orders) {
+	scan->ResolveOperatorTypes();
 	auto order = make_uniq<LogicalOrder>(std::move(orders));
-	order->children.push_back(std::move(plan));
-	return LogicalProjection::CreateIdentity(binder.GenerateTableIndex(), std::move(order));
+	order->children.push_back(std::move(scan));
+	auto sorted = LogicalProjection::CreateIdentity(binder.GenerateTableIndex(), std::move(order));
+	sorted->ResolveOperatorTypes();
+	return std::move(sorted);
 }
 
 optional_ptr<DuckLakeTableEntry>
@@ -713,9 +733,9 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::PlanRewriteScan(
 	return root;
 }
 
-unique_ptr<LogicalOperator>
-DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry> source_files,
-                                             bool bind_to_latest_schema, bool global_sort) {
+unique_ptr<LogicalOperator> DuckLakeCompactor::GenerateCompactionCommand(
+    vector<DuckLakeCompactionFileEntry> source_files, bool bind_to_latest_schema,
+    const vector<DuckLakeSortPrefixKey> &sort_prefix, vector<DuckLakeSortRange> sort_ranges) {
 	auto &table =
 	    GetVersionTable(bind_to_latest_schema ? optional_idx() : optional_idx(source_files[0].schema_version));
 
@@ -805,14 +825,6 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	DuckLakeCopyInput copy_input(context, table, data_path);
 	// merge_adjacent_files does not use partitioning information - instead we always merge within partitions
 	copy_input.partition_data = nullptr;
-	unique_ptr<LogicalCopyToFile> copy;
-	auto root = PlanRewriteScan(
-	    context, binder, table, copy_input, write_snapshot_id,
-	    [&](DuckLakeFunctionInfo &read_info) {
-		    return make_uniq<DuckLakeMultiFileList>(read_info, std::move(files_to_scan));
-	    },
-	    copy);
-
 	// The files of an older schema version are sorted by the sort of that version when it is stable, and record its id.
 	// Otherwise they are sorted by the latest sort as far as their columns allow, and record no id, as they were not
 	// written under it.
@@ -820,16 +832,48 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	bool own_sort = bind_to_latest_schema || (version_sort && version_sort->IsStable());
 	auto &sort_table = own_sort ? table : latest_table;
 	auto sort_data = sort_table.GetSortData();
+	bool global_sort = !sort_ranges.empty();
+	if (!global_sort) {
+		// one range without cuts holds all files
+		sort_ranges.emplace_back();
+		for (idx_t file_idx = 0; file_idx < files_to_scan.size(); file_idx++) {
+			sort_ranges[0].files.push_back(file_idx);
+		}
+	}
+	unique_ptr<LogicalCopyToFile> copy;
+	vector<unique_ptr<LogicalOperator>> range_scans;
 	bool sort_applied = false;
-	if (sort_data) {
-		auto unsorted_root = root.get();
-		root = DuckLakeCompactor::InsertSort(binder, root, table, sort_table, sort_data);
-		// InsertSort returns root if the sort isn't in DuckDB dialect.
-		sort_applied = root.get() != unsorted_root;
+	for (auto &range : sort_ranges) {
+		vector<DuckLakeFileListEntry> range_files;
+		for (auto file_idx : range.files) {
+			range_files.push_back(files_to_scan[file_idx]);
+		}
+		// every range scans with bindings of its own, which the copy options project, the copy is the same for all
+		unique_ptr<LogicalCopyToFile> range_copy;
+		auto scan = PlanRewriteScan(
+		    context, binder, table, copy_input, write_snapshot_id,
+		    [&](DuckLakeFunctionInfo &read_info) {
+			    return make_uniq<DuckLakeMultiFileList>(read_info, std::move(range_files));
+		    },
+		    range_copy);
+		if (!copy) {
+			copy = std::move(range_copy);
+		}
+		auto orders =
+		    sort_data ? BindSortToScan(binder, *scan, table, sort_table, *sort_data) : vector<BoundOrderByNode>();
+		if (!orders.empty()) {
+			scan = FilterSortRange(context, std::move(scan), sort_prefix, orders, range);
+			scan = SortScan(binder, std::move(scan), std::move(orders));
+			sort_applied = true;
+		} else if (global_sort) {
+			throw InternalException("DuckLakeCompactor: a global sort could not evaluate its sort keys on the files");
+		}
+		range_scans.push_back(std::move(scan));
 	}
-	if (global_sort && !sort_applied) {
-		throw InternalException("DuckLakeCompactor: a global sort could not evaluate its sort keys on the files");
-	}
+	auto column_count = range_scans[0]->types.size();
+	// the copy writes the rows in the order of the ranges
+	auto root = range_scans.size() == 1 ? std::move(range_scans[0])
+	                                    : binder.UnionOperators(std::move(range_scans), column_count);
 
 	// adjacent files are merged into one file that starts at the first file's row_id_start, a global sort writes files
 	// of the target size

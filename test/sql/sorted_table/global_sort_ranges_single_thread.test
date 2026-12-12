@@ -1,0 +1,82 @@
+# name: test/sql/sorted_table/global_sort_ranges_single_thread.test
+# description: a global sort cut into ranges writes its files in order with one thread
+# group: [sorted_table]
+
+# On the pinned DuckDB an ordered COPY of a UNION ALL does not keep the order of its branches with one thread;
+# duckdb/duckdb#29129 fixes it
+mode skip
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/global_sort_ranges_single_thread', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+statement ok
+SET threads = 4;
+CALL dl.set_option('parquet_row_group_size', 1000);
+CALL dl.set_option('target_file_size', '256KB');
+CALL enable_logging(level => 'debug');
+
+# The most ranges read by a global sort of a table since the logs were truncated
+statement ok
+CREATE TEMP MACRO ranges_of(name) AS TABLE
+SELECT max(regexp_extract(message, '(\d+) range\(s\)', 1)::INT) AS ranges
+FROM duckdb_logs WHERE message LIKE 'DuckLake global sort of table ' || name || ':%';
+
+# Counts the rows that a view of the table, with its rowids, holds in one of the tables but not the other
+statement ok
+CREATE TEMP MACRO changed_rows(before, after) AS TABLE
+SELECT count(*) FROM (
+	FROM query_table(before) EXCEPT ALL FROM query_table(after)
+	UNION ALL
+	(FROM query_table(after) EXCEPT ALL FROM query_table(before)));
+
+# Reads a view of filename, file_row_number and r, the rank of the row in the full sort order. Counts the rows of a
+# file that are out of order, and the files whose ranks overlap the files before them.
+statement ok
+CREATE TEMP MACRO out_of_order(ranked) AS TABLE
+SELECT count(*) FILTER (prev_r > r) AS in_files, (
+	SELECT count(*) FROM (
+		SELECT lo, lag(hi) OVER (ORDER BY lo, hi) AS prev_hi
+		FROM (SELECT min(r) AS lo, max(r) AS hi FROM query_table(ranked) GROUP BY filename))
+	WHERE prev_hi > lo) AS across_files
+FROM (SELECT r, lag(r) OVER (PARTITION BY filename ORDER BY file_row_number) AS prev_r FROM query_table(ranked))
+
+# Three writes over all keys next to the files of an earlier sort of three such writes, sorted in ranges on a single
+# thread: the rows are in order within and across the written files as on several threads
+statement ok
+CREATE TABLE one(k BIGINT, v VARCHAR);
+ALTER TABLE one SET SORTED BY (k);
+INSERT INTO one SELECT (j * 7919) % 200000, md5(j::VARCHAR) FROM range(0, 200000) r(j);
+INSERT INTO one SELECT (j * 7907) % 200000, md5(j::VARCHAR) FROM range(0, 200000) r(j);
+INSERT INTO one SELECT (j * 7901) % 200000, md5(j::VARCHAR) FROM range(0, 200000) r(j);
+SET memory_limit = '48MB';
+CALL ducklake_merge_adjacent_files('dl', 'one', global_sort => true);
+RESET memory_limit;
+INSERT INTO one SELECT (j * 7919) % 200000, md5(j::VARCHAR) FROM range(0, 200000) r(j);
+INSERT INTO one SELECT (j * 7907) % 200000, md5(j::VARCHAR) FROM range(0, 200000) r(j);
+INSERT INTO one SELECT (j * 7901) % 200000, md5(j::VARCHAR) FROM range(0, 200000) r(j);
+CREATE TEMP VIEW one_rows AS SELECT rowid AS r, k, v FROM one;
+CREATE TEMP TABLE one_before AS FROM one_rows;
+CREATE TEMP VIEW one_ranked AS SELECT filename, file_row_number, dense_rank() OVER (ORDER BY k) AS r FROM one;
+CALL truncate_duckdb_logs();
+SET threads = 1;
+SET memory_limit = '48MB';
+CALL ducklake_merge_adjacent_files('dl', 'one', global_sort => true);
+RESET memory_limit;
+SET threads = 4;
+
+query IIII
+SELECT ranges > 2, (FROM changed_rows('one_before', 'one_rows')), (SELECT in_files FROM out_of_order('one_ranked')), (SELECT across_files FROM out_of_order('one_ranked'))
+FROM ranges_of('one')
+----
+true	0	0	0
