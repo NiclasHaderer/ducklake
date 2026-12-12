@@ -29,13 +29,14 @@ DuckLakeMultiFileList::DuckLakeMultiFileList(DuckLakeFunctionInfo &read_info,
                                              vector<DuckLakeDataFile> transaction_local_files_p,
                                              shared_ptr<DuckLakeInlinedData> transaction_local_data_p,
                                              unique_ptr<FilterPushdownInfo> filter_info_p)
-    : read_info(read_info), read_file_list(false), transaction_local_files(std::move(transaction_local_files_p)),
+    : read_info(read_info), read_file_list(false), explicit_files(false),
+      transaction_local_files(std::move(transaction_local_files_p)),
       transaction_local_data(std::move(transaction_local_data_p)), filter_info(std::move(filter_info_p)) {
 }
 
 DuckLakeMultiFileList::DuckLakeMultiFileList(DuckLakeFunctionInfo &read_info,
                                              vector<DuckLakeFileListEntry> files_to_scan)
-    : read_info(read_info), files(std::move(files_to_scan)), read_file_list(true) {
+    : read_info(read_info), files(std::move(files_to_scan)), read_file_list(true), explicit_files(true) {
 }
 
 static DuckLakeFileListEntry InlinedDataEntry(const DuckLakeInlinedTableInfo &inlined_table) {
@@ -48,7 +49,7 @@ static DuckLakeFileListEntry InlinedDataEntry(const DuckLakeInlinedTableInfo &in
 
 DuckLakeMultiFileList::DuckLakeMultiFileList(DuckLakeFunctionInfo &read_info,
                                              const DuckLakeInlinedTableInfo &inlined_table)
-    : read_info(read_info), read_file_list(true) {
+    : read_info(read_info), read_file_list(true), explicit_files(true) {
 	files.push_back(InlinedDataEntry(inlined_table));
 	inlined_data_tables.push_back(inlined_table);
 }
@@ -549,6 +550,7 @@ unique_ptr<MultiFileList> DuckLakeMultiFileList::Copy() const {
 	result->has_projection = has_projection;
 	result->projection = projection;
 	result->read_file_list = read_file_list;
+	result->explicit_files = explicit_files;
 	result->delete_scans = delete_scans;
 	result->inlined_data_tables = inlined_data_tables;
 	return std::move(result);
@@ -825,7 +827,8 @@ bool DuckLakeMultiFileList::CanUseGlobalStats() const {
 
 bool DuckLakeMultiFileList::SupportsFilterPushdown() const {
 	// a column retyped in this transaction keeps the stats written under its old type until commit
-	return read_info.scan_type == DuckLakeScanType::SCAN_TABLE && !read_info.table.ChangedColumnType();
+	return !explicit_files && read_info.scan_type == DuckLakeScanType::SCAN_TABLE &&
+	       !read_info.table.ChangedColumnType();
 }
 
 bool DuckLakeMultiFileList::IsDeleteScan() const {
