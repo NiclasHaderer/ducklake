@@ -10,6 +10,7 @@
 
 #include "duckdb/common/multi_file/multi_file_data.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/function/partition_stats.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parallel/thread_context.hpp"
@@ -32,6 +33,11 @@ public:
 
 	//! Find a column by name, returns invalid index if not found
 	optional_idx FindColumn(const Identifier &name) const;
+
+	//! The columns of the file with their field ids, which the statistics of its row groups are indexed by
+	const vector<MultiFileColumnDefinition> &GetFileColumns() const;
+	//! The row groups of the file with the statistics of their columns, read from its footer
+	vector<PartitionStatistics> GetRowGroups() const;
 
 	//! Set filters to push down to the scan
 	void SetFilters(unique_ptr<TableFilterSet> filters);

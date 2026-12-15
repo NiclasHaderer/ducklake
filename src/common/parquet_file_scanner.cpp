@@ -85,6 +85,16 @@ optional_idx ParquetFileScanner::FindColumn(const Identifier &name) const {
 	return index == DConstants::INVALID_INDEX ? optional_idx() : optional_idx(index);
 }
 
+const vector<MultiFileColumnDefinition> &ParquetFileScanner::GetFileColumns() const {
+	return bind_data->Cast<MultiFileBindData>().initial_reader->GetColumns();
+}
+
+vector<PartitionStatistics> ParquetFileScanner::GetRowGroups() const {
+	BoundTableFunction bound_function(parquet_scan);
+	GetPartitionStatsInput input(bound_function, bind_data.get());
+	return parquet_scan.get_partition_stats(context, input);
+}
+
 void ParquetFileScanner::SetFilters(unique_ptr<TableFilterSet> filters_p) {
 	filters = std::move(filters_p);
 }
