@@ -324,3 +324,61 @@ SELECT list(k ORDER BY file_row_number) = list(k ORDER BY b, k) FROM inlined GRO
 ----
 true
 true
+
+# Whether a data file has the current sort id of its table
+statement ok
+CREATE MACRO memory.is_current(file) AS (
+	SELECT f.sort_id = (SELECT max(i.sort_id) FROM meta.ducklake_sort_info i
+		WHERE i.table_id = f.table_id AND i.sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility))
+	FROM meta.ducklake_data_file f WHERE file LIKE '%' || f.path)
+
+# A global sort sorts the files of each schema version among themselves, by the sort of that version: the files written
+# before the retype by the old spec on the stored values, and record its id. A second call rewrites nothing.
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'to_float', global_sort => true)
+
+query II
+SELECT memory.is_current(filename), list(i ORDER BY file_row_number) FROM to_float GROUP BY ALL ORDER BY ALL
+----
+false	[7, 9, 1, 0]
+true	[8, 4, 5]
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'to_float', global_sort => true)
+----
+
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'to_tz', global_sort => true)
+
+statement ok
+CALL ducklake_merge_adjacent_files('dl', 'year_tz', global_sort => true)
+
+query II
+SELECT memory.is_current(filename), list(i ORDER BY file_row_number) FROM year_tz GROUP BY ALL ORDER BY ALL
+----
+false	[1, 5, 0, 4]
+true	[6, 2, 3]
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'to_tz', global_sort => true)
+----
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'year_tz', global_sort => true)
+----
+
+# the files sorted in New York are in order under the spec they record in any time zone, as it sorts the stored values
+statement ok
+SET TimeZone = 'UTC'
+
+query II
+SELECT memory.is_current(filename), list(ts ORDER BY file_row_number) = list_sort(list(ts)) FROM to_tz GROUP BY ALL ORDER BY ALL
+----
+false	true
+true	true
+
+statement ok
+RESET TimeZone
