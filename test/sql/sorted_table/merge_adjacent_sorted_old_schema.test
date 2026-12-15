@@ -463,3 +463,76 @@ statement error
 SELECT files_processed, files_created FROM ducklake_merge_adjacent_files('lake', 'o')
 ----
 Positional reference 2 out of range
+
+# a stable sort set after the schema version of the files ended sorts them, but they record no sort id, as they were
+# not written under it, and a second merge leaves them as they are
+statement ok
+CREATE TABLE lake.after (id BIGINT, v BIGINT, w BIGINT)
+
+statement ok
+INSERT INTO lake.after VALUES (1, 30, 0), (2, 10, 0)
+
+statement ok
+INSERT INTO lake.after VALUES (3, 20, 0)
+
+statement ok
+ALTER TABLE lake.after RENAME COLUMN w TO w2
+
+statement ok
+ALTER TABLE lake.after SET SORTED BY (v)
+
+query II
+SELECT files_processed, files_created FROM ducklake_merge_adjacent_files('lake', 'after')
+----
+2	1
+
+query II
+SELECT list(id ORDER BY file_row_number), count(f.sort_id) FROM lake.after
+JOIN __ducklake_metadata_lake.ducklake_data_file f ON filename LIKE '%' || f.path
+----
+[2, 3, 1]	0
+
+query IIII
+CALL ducklake_merge_adjacent_files('lake', 'after')
+----
+
+# the files of an older schema version are sorted by its stable sort, the last one of that version, and record its id,
+# also once the snapshots of the version expired
+statement ok
+CREATE TABLE lake.ex (k INTEGER, i INTEGER)
+
+statement ok
+INSERT INTO lake.ex VALUES (2, 100)
+
+statement ok
+ALTER TABLE lake.ex SET SORTED BY (k)
+
+statement ok
+INSERT INTO lake.ex VALUES (3, 1), (1, 2)
+
+statement ok
+INSERT INTO lake.ex VALUES (2, 3), (4, 4)
+
+statement ok
+ALTER TABLE lake.ex SET SORTED BY (k DESC)
+
+statement ok
+ALTER TABLE lake.ex ALTER COLUMN k TYPE BIGINT
+
+statement ok
+INSERT INTO lake.ex VALUES (5, 5)
+
+statement ok
+CALL ducklake_expire_snapshots('lake', older_than => now())
+
+query II
+SELECT files_processed, files_created FROM ducklake_merge_adjacent_files('lake', 'ex')
+----
+3	1
+
+query II
+SELECT list(k ORDER BY file_row_number), count(*) FILTER (sort_id IS NOT NULL) FROM lake.ex
+JOIN __ducklake_metadata_lake.ducklake_data_file f ON filename LIKE '%' || f.path GROUP BY filename ORDER BY ALL
+----
+[4, 3, 2, 2, 1]	5
+[5]	1

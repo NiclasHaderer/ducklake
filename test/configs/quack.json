@@ -293,7 +293,13 @@
     {
       "reason": "FIXME: Not implemented Error: Multiple streaming scans or streaming scans + CTAS / insert in the same query are not currently supported",
       "paths": [
-        "test/sql/sorted_table/set_sorted_by_idempotent.test"
+        "test/sql/sorted_table/set_sorted_by_idempotent.test",
+        "test/sql/migration/v11_to_v20_dev1.test",
+        "test/sql/retry/sort_spec_commit_retry.test",
+        "test/sql/sorted_table/data_file_sort_id.test",
+        "test/sql/sorted_table/data_file_sort_id_stable.test",
+        "test/sql/sorted_table/sort_key_types.test",
+        "test/sql/sorted_table/sort_spec_retype.test"
       ]
     },
     {

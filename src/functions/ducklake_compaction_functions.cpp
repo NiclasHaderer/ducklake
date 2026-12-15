@@ -46,7 +46,7 @@ namespace duckdb {
 vector<OrderByNode> DuckLakeCompactor::ParseSortOrders(const DuckLakeSort &sort_data) {
 	vector<OrderByNode> pre_bound_orders;
 	for (auto &field : sort_data.fields) {
-		if (field.dialect != "duckdb") {
+		if (!IsDuckDBDialect(field.dialect)) {
 			continue;
 		}
 		auto parsed_expression = Parser::GetBuiltinParser().ParseExpressionList(field.expression);
@@ -56,22 +56,51 @@ vector<OrderByNode> DuckLakeCompactor::ParseSortOrders(const DuckLakeSort &sort_
 }
 
 vector<BoundOrderByNode> DuckLakeCompactor::BindSortOrders(Binder &binder, SchemaCatalogEntry &schema,
-                                                           const ColumnList &columns, const Identifier &table_name,
-                                                           TableIndex table_index,
-                                                           const vector<OrderByNode> &pre_bound_orders) {
-	DuckLakeTableEntry::ValidateSortExpressionColumns(columns, pre_bound_orders);
-	vector<OrderByNode> orders;
-	for (auto &order : pre_bound_orders) {
-		orders.emplace_back(order.type, order.null_order, order.expression->Copy());
+                                                           const ColumnList &columns,
+                                                           const DuckLakeFieldData &field_data,
+                                                           const Identifier &table_name, TableIndex table_index,
+                                                           const DuckLakeSort &sort) {
+	vector<OrderByNode> sql_orders;
+	for (auto &field : sort.fields) {
+		if (IsDuckDBDialect(field.dialect) && !field.key) {
+			auto parsed_expression = Parser::GetBuiltinParser().ParseExpressionList(field.expression);
+			sql_orders.emplace_back(field.sort_direction, field.null_order, std::move(parsed_expression[0]));
+		}
 	}
-	auto sort_binder = Binder::CreateBinder(binder.context, &binder);
-	// a search path cannot name a nested schema
-	if (!schema.GetParentSchema()) {
-		// names in the sort expressions resolve in the schema of the table first, as in a view
-		sort_binder->SetSearchPath(schema.ParentCatalog(), schema.name);
+	vector<BoundOrderByNode> bound_sql_orders;
+	if (!sql_orders.empty()) {
+		DuckLakeTableEntry::ValidateSortExpressionColumns(columns, sql_orders);
+		auto sort_binder = Binder::CreateBinder(binder.context, &binder);
+		// a search path cannot name a nested schema
+		if (!schema.GetParentSchema()) {
+			// names in the sort expressions resolve in the schema of the table first, as in a view
+			sort_binder->SetSearchPath(schema.ParentCatalog(), schema.name);
+		}
+		bound_sql_orders =
+		    BindOrderByNodes(*sort_binder, table_index, table_name, StringsToIdentifiers(columns.GetColumnNames()),
+		                     columns.GetColumnTypes(), sql_orders);
 	}
-	return BindOrderByNodes(*sort_binder, table_index, table_name, StringsToIdentifiers(columns.GetColumnNames()),
-	                        columns.GetColumnTypes(), orders);
+	vector<BoundOrderByNode> result;
+	idx_t sql_order_idx = 0;
+	for (auto &field : sort.fields) {
+		if (!IsDuckDBDialect(field.dialect)) {
+			continue;
+		}
+		if (!field.key) {
+			result.push_back(std::move(bound_sql_orders[sql_order_idx++]));
+			continue;
+		}
+		auto field_id = field_data.GetByFieldIndex(field.key->field_id);
+		if (!field_id) {
+			throw InternalException("DuckLake sort key references a column that is not in the table");
+		}
+		auto &column = columns.GetColumn(field_id->Name());
+		auto column_ref = make_uniq<BoundColumnRefExpression>(
+		    column.Name(), column.Type(), ColumnBinding(table_index, ProjectionIndex(column.Logical().index)));
+		auto key = DuckLakePartitionUtils::ApplyPartitionTransform(binder.context, std::move(column_ref), *field.key);
+		result.emplace_back(field.sort_direction, field.null_order, std::move(key));
+	}
+	return result;
 }
 
 PhysicalOperator &DuckLakeLogicalCompaction::CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) {
@@ -87,7 +116,8 @@ PhysicalOperator &DuckLakeLogicalCompaction::CreatePlan(ClientContext &context, 
 		transaction.ReleaseMetadataTransaction();
 	}
 	return planner.Make<DuckLakeCompaction>(types, table, std::move(source_files), std::move(encryption_key),
-	                                        partition_id, std::move(partition_values), row_id_start, child, type);
+	                                        partition_id, sort_id, std::move(partition_values), row_id_start, child,
+	                                        type);
 }
 
 //===--------------------------------------------------------------------===//
@@ -95,12 +125,12 @@ PhysicalOperator &DuckLakeLogicalCompaction::CreatePlan(ClientContext &context, 
 //===--------------------------------------------------------------------===//
 DuckLakeCompaction::DuckLakeCompaction(PhysicalPlan &physical_plan, const vector<LogicalType> &types,
                                        DuckLakeTableEntry &table, vector<DuckLakeCompactionFileEntry> source_files_p,
-                                       string encryption_key_p, optional_idx partition_id,
+                                       string encryption_key_p, optional_idx partition_id, optional_idx sort_id,
                                        vector<Value> partition_values_p, optional_idx row_id_start,
                                        PhysicalOperator &child, CompactionType type)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, types, 0), table(table),
       source_files(std::move(source_files_p)), encryption_key(std::move(encryption_key_p)), partition_id(partition_id),
-      partition_values(std::move(partition_values_p)), row_id_start(row_id_start), type(type) {
+      sort_id(sort_id), partition_values(std::move(partition_values_p)), row_id_start(row_id_start), type(type) {
 	children.push_back(child);
 }
 
@@ -135,7 +165,7 @@ unique_ptr<GlobalSinkState> DuckLakeCompaction::GetGlobalSinkState(ClientContext
 
 SinkResultType DuckLakeCompaction::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &global_state = input.global_state.Cast<DuckLakeInsertGlobalState>();
-	DuckLakeInsert::AddWrittenFiles(global_state, chunk, encryption_key, partition_id);
+	DuckLakeInsert::AddWrittenFiles(global_state, chunk, encryption_key, partition_id, sort_id);
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
@@ -504,10 +534,9 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::InsertSort(Binder &binder, unique
 	auto bindings = plan->GetColumnBindings();
 	D_ASSERT(!bindings.empty());
 	auto scan_index = bindings[0].table_index;
-	auto sort_orders = ParseSortOrders(*sort_data);
 	// the sort refers to the latest table, an invalid one reports the same error as an insert
-	auto orders = BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(), latest_table.name, scan_index,
-	                             sort_orders);
+	auto orders = BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(), latest_table.GetFieldData(),
+	                             latest_table.name, scan_index, *sort_data);
 	if (orders.empty()) {
 		// Then the sorts were not in the DuckDB dialect and we return the original plan
 		return std::move(plan);
@@ -572,6 +601,18 @@ DuckLakeTableEntry &DuckLakeCompactor::GetLatestTableEntry(DuckLakeCatalog &cata
 	return latest_entry->Cast<DuckLakeTableEntry>();
 }
 
+DuckLakeTableEntry &DuckLakeCompactor::GetVersionTable(optional_idx schema_version) {
+	auto snapshot = transaction.GetSnapshot();
+	if (schema_version.IsValid()) {
+		snapshot = transaction.GetMetadataManager().GetLastSnapshotOfSchemaVersion(table_id, schema_version.GetIndex());
+	}
+	auto entry = catalog.GetEntryById(transaction, snapshot, table_id);
+	if (!entry) {
+		throw InternalException("DuckLakeCompactor: failed to find table entry for given snapshot id");
+	}
+	return entry->Cast<DuckLakeTableEntry>();
+}
+
 unique_ptr<LogicalOperator> DuckLakeCompactor::PlanRewriteScan(
     ClientContext &context, Binder &binder, DuckLakeTableEntry &table, DuckLakeCopyInput &copy_input,
     bool write_snapshot_id,
@@ -620,20 +661,8 @@ unique_ptr<LogicalOperator> DuckLakeCompactor::PlanRewriteScan(
 unique_ptr<LogicalOperator>
 DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry> source_files,
                                              bool bind_to_latest_schema) {
-	// cross-schema groups bind to the latest snapshot and others to the start of their schema version
-	optional_ptr<DuckLakeTableEntry> entry;
-	if (bind_to_latest_schema) {
-		auto latest_entry = catalog.GetEntryById(transaction, transaction.GetSnapshot(), table_id);
-		if (latest_entry) {
-			entry = &latest_entry->Cast<DuckLakeTableEntry>();
-		}
-	} else {
-		entry = catalog.GetTableAtSchemaVersion(transaction, table_id, source_files[0].schema_version);
-	}
-	if (!entry) {
-		throw InternalException("DuckLakeCompactor: failed to find table entry for given snapshot id");
-	}
-	auto &table = *entry;
+	auto &table =
+	    GetVersionTable(bind_to_latest_schema ? optional_idx() : optional_idx(source_files[0].schema_version));
 
 	auto partition_id = source_files[0].file.partition_id;
 	auto partition_values = source_files[0].file.partition_values;
@@ -729,11 +758,17 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	    },
 	    copy);
 
-	auto sort_data = latest_table.GetSortData();
+	// The files of an older schema version are sorted by the sort of that version when it is stable, and record its id.
+	// Otherwise they are sorted by the latest sort as far as their columns allow, and record no id, as they were not
+	// written under it.
+	auto version_sort = table.GetSortData();
+	bool own_sort = bind_to_latest_schema || (version_sort && version_sort->IsStable());
+	auto &sort_table = own_sort ? table : latest_table;
+	auto sort_data = sort_table.GetSortData();
 	bool sort_applied = false;
 	if (sort_data) {
 		auto unsorted_root = root.get();
-		root = DuckLakeCompactor::InsertSort(binder, root, table, latest_table, sort_data);
+		root = DuckLakeCompactor::InsertSort(binder, root, table, sort_table, sort_data);
 		// InsertSort returns root if the sort isn't in DuckDB dialect.
 		sort_applied = root.get() != unsorted_root;
 	}
@@ -742,8 +777,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	bool merge_in_order = type == CompactionType::MERGE_ADJACENT_TABLES && files_are_adjacent;
 	copy->table_index = binder.GenerateTableIndex();
 	if (!merge_in_order) {
-		copy->preserve_order =
-		    sort_applied ? PreserveOrderType::PRESERVE_ORDER : PreserveOrderType::DONT_PRESERVE_ORDER;
+		copy->preserve_order = PreserveOrderType::DONT_PRESERVE_ORDER;
 	} else {
 		auto &fs = FileSystem::GetFileSystem(context);
 		copy->file_path = copy->filename_pattern.CreateFilename(fs, copy->file_path, "parquet", 0);
@@ -752,6 +786,8 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 		copy->preserve_order = PreserveOrderType::PRESERVE_ORDER;
 	}
 	copy->per_thread_output = false;
+	// a sorted rewrite keeps its order across the files it rotates
+	auto sort_id = DuckLakeInsert::PreserveSortedOrder(*copy, sort_applied ? sort_data.get() : nullptr);
 	copy->children.push_back(std::move(root));
 
 	optional_idx target_row_id_start;
@@ -763,6 +799,7 @@ DuckLakeCompactor::GenerateCompactionCommand(vector<DuckLakeCompactionFileEntry>
 	auto compaction = make_uniq<DuckLakeLogicalCompaction>(
 	    binder.GenerateTableIndex(), table, std::move(actionable_source_files), std::move(copy_input.encryption_key),
 	    partition_id, std::move(partition_values), target_row_id_start, type);
+	compaction->sort_id = own_sort ? sort_id : optional_idx();
 	compaction->children.push_back(std::move(copy));
 	return std::move(compaction);
 }

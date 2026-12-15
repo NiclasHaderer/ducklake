@@ -2063,10 +2063,11 @@ DuckLakeFileInfo DuckLakeTransactionState::GetNewDataFile(const DuckLakeDataFile
 	auto data_file = DuckLakeTransaction::BuildDataFileInfo(file, commit_state, table_id, row_id_start);
 	commit_state.PrepareFloatBounds(table_id, data_file.column_stats);
 	commit_state.ClearRetypedCreatedBounds(table_id, data_file.column_stats);
-	commit_state.RemapPartitionId(data_file.partition_id);
-	if (data_file.partition_id.IsValid() &&
-	    data_file.partition_id.GetIndex() >= DuckLakeConstants::TRANSACTION_LOCAL_ID_START) {
-		throw InternalException("Cannot commit data file with transaction-local partition id");
+	for (auto spec_id : {&data_file.partition_id, &data_file.sort_id}) {
+		commit_state.RemapSpecId(*spec_id);
+		if (spec_id->IsValid() && spec_id->GetIndex() >= DuckLakeConstants::TRANSACTION_LOCAL_ID_START) {
+			throw InternalException("Cannot commit data file with a transaction-local partition or sort id");
+		}
 	}
 	commit_state.RemapMappingIndex(data_file.mapping_id);
 	return data_file;
@@ -3546,6 +3547,7 @@ void DuckLakeTransactionState::GetNewTableInfo(DuckLakeCommitState &commit_state
 		}
 		case LocalChangeType::SET_SORT_KEY: {
 			auto sort_key = DuckLakeTransaction::GetNewSortKey(commit_state, table);
+			sort_key.replaces_equal_spec = table.StartsSortSpec();
 			result.new_sort_keys.push_back(std::move(sort_key));
 			transaction_changes.altered_tables.insert(table_id);
 			break;
@@ -3637,6 +3639,11 @@ void DuckLakeTransactionState::GetNewTableInfo(DuckLakeCommitState &commit_state
 				auto partition_key = DuckLakeTransaction::GetNewPartitionKey(commit_state, table);
 				partition_key.replaces_equal_spec = true;
 				result.new_partition_keys.push_back(std::move(partition_key));
+			}
+			if (table.StartsSortSpec()) {
+				auto sort_key = DuckLakeTransaction::GetNewSortKey(commit_state, table);
+				sort_key.replaces_equal_spec = true;
+				result.new_sort_keys.push_back(std::move(sort_key));
 			}
 			for (auto &new_field : changed_fields.new_fields) {
 				auto field_index = new_field.column_info.id;
@@ -4138,17 +4145,18 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 			// only a commit that changes a partition or sort spec compares it with the committed ones
 			existing_catalog = DuckLakeMetadataManager::BuildCatalogForSnapshot(
 			    commit_snapshot, context.query_metadata_with_snapshot, data_path, separator,
-			    context.SupportsV1_1Metadata(), context.SupportsRowVisibility(), DuckLakeBranchChain::Main());
+			    context.SupportsV1_1Metadata(), context.SupportsRowVisibility(), context.SupportsDataFileOrder(),
+			    DuckLakeBranchChain::Main());
 		}
 		batch_queries += DuckLakeMetadataManager::WriteNewPartitionKeys(
 		    existing_catalog.partitions, result.new_partition_keys, context.SupportsRowVisibility());
-		auto unchanged_partition_ids =
-		    DuckLakeMetadataManager::GetUnchangedPartitionIds(existing_catalog.partitions, result.new_partition_keys);
-		for (auto &partition_id : commit_state.committed_partition_ids) {
+		auto unchanged_spec_ids = DuckLakeMetadataManager::GetUnchangedSpecIds(
+		    existing_catalog.partitions, result.new_partition_keys, existing_catalog.sorts, result.new_sort_keys);
+		for (auto &spec_id : commit_state.committed_spec_ids) {
 			// files of a spec that equals the committed one keep the committed spec
-			auto unchanged = unchanged_partition_ids.find(partition_id.second);
-			if (unchanged != unchanged_partition_ids.end()) {
-				partition_id.second = unchanged->second;
+			auto unchanged = unchanged_spec_ids.find(spec_id.second);
+			if (unchanged != unchanged_spec_ids.end()) {
+				spec_id.second = unchanged->second;
 			}
 		}
 		batch_queries += DuckLakeMetadataManager::WriteNewViews(result.new_views, context.SupportsRowVisibility());
@@ -4184,8 +4192,9 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		batch_queries += WriteAddedFieldStats(result.added_fields, get_stats_map(), context);
 		batch_queries += context.write_inlined_tables(commit_snapshot, result.new_inlined_data_tables,
 		                                              commit_state.replaced_inlined_tables);
-		batch_queries += DuckLakeMetadataManager::WriteNewSortKeys(existing_catalog.sorts, result.new_sort_keys,
-		                                                           context.SupportsRowVisibility());
+		batch_queries +=
+		    DuckLakeMetadataManager::WriteNewSortKeys(existing_catalog.sorts, result.new_sort_keys,
+		                                              context.SupportsRowVisibility(), context.SupportsDataFileOrder());
 		new_tables_result = result.new_tables;
 		new_inlined_data_tables_result = result.new_inlined_data_tables;
 	}
@@ -4211,7 +4220,7 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		}
 		return DuckLakeMetadataManager::WriteNewDataFilesSqlBatch(
 		    files, table_relative_paths(files, &DuckLakeFileInfo::file_name), context.SupportsV1_1Metadata(),
-		    context.SupportsFileVisibilityEvents(), context.commit_chain);
+		    context.SupportsFileVisibilityEvents(), context.SupportsDataFileOrder(), context.commit_chain);
 	};
 
 	// write new data / data files

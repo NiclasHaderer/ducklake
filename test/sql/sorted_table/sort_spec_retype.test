@@ -1,0 +1,326 @@
+# name: test/sql/sorted_table/sort_spec_retype.test
+# description: a retype of a key column of a stable sort spec starts a new spec with the same fields, as a cast can order values differently, so files written before it keep the old sort id
+# group: [sorted_table]
+
+require ducklake
+
+require parquet
+
+require icu
+
+test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/sort_spec_retype', METADATA_CATALOG 'meta', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+USE dl
+
+# The distinct sort ids of the files, the files without one, and the sort specs of the table
+statement ok
+CREATE MACRO memory.sort_ids(tbl) AS (
+	SELECT [count(DISTINCT f.sort_id), count(*) FILTER (f.sort_id IS NULL), (
+		SELECT count(*) FROM meta.ducklake_sort_info i WHERE i.table_id = any_value(t.table_id))]
+	FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id)
+	WHERE t.table_name = tbl
+		AND NOT EXISTS (SELECT 1 FROM meta.ducklake_table_visibility e WHERE e.table_id = t.table_id AND e.row_snapshot = t.begin_snapshot))
+
+# The files of a table that have its current sort id
+statement ok
+CREATE MACRO memory.current_sort_files(tbl) AS (
+	SELECT count(*) FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id)
+	WHERE t.table_name = tbl AND f.sort_id = (SELECT max(i.sort_id) FROM meta.ducklake_sort_info i
+		WHERE i.table_id = t.table_id AND i.sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility)))
+
+# two INTEGERs that round to one FLOAT are ordered by the key after them once the column is a FLOAT
+statement ok
+CREATE TABLE to_float(k INTEGER, i INTEGER)
+
+statement ok
+ALTER TABLE to_float SET SORTED BY (k, i)
+
+statement ok
+INSERT INTO to_float VALUES (16777217, 1), (16777216, 9)
+
+statement ok
+INSERT INTO to_float VALUES (16777218, 0), (16777215, 7)
+
+statement ok
+ALTER TABLE to_float ALTER k TYPE FLOAT
+
+statement ok
+INSERT INTO to_float VALUES (16777216, 5), (16777217, 4)
+
+statement ok
+INSERT INTO to_float VALUES (16777215, 8)
+
+query II
+SELECT memory.sort_ids('to_float'), memory.current_sort_files('to_float')
+----
+[2, 0, 2]	2
+
+# A TIMESTAMP is cast to a TIMESTAMPTZ in the session time zone, which moves a time in the gap of a DST change past the
+# times after it
+statement ok
+SET TimeZone = 'America/New_York'
+
+statement ok
+CREATE TABLE to_tz(ts TIMESTAMP)
+
+statement ok
+ALTER TABLE to_tz SET SORTED BY (ts)
+
+statement ok
+INSERT INTO to_tz VALUES (TIMESTAMP '2024-03-10 03:10'), (TIMESTAMP '2024-03-10 02:30'), (TIMESTAMP '2024-03-10 01:59')
+
+statement ok
+INSERT INTO to_tz VALUES (TIMESTAMP '2024-03-10 02:45'), (TIMESTAMP '2024-03-10 01:30')
+
+statement ok
+ALTER TABLE to_tz ALTER ts TYPE TIMESTAMPTZ
+
+statement ok
+INSERT INTO to_tz VALUES (TIMESTAMPTZ '2024-03-10 03:20-04'), (TIMESTAMPTZ '2024-03-10 01:00-05')
+
+statement ok
+INSERT INTO to_tz VALUES (TIMESTAMPTZ '2024-03-10 01:10-05')
+
+query II
+SELECT memory.sort_ids('to_tz'), memory.current_sort_files('to_tz')
+----
+[2, 0, 2]	2
+
+# so does the year of a time on New Year's Eve
+statement ok
+CREATE TABLE year_tz(ts TIMESTAMP, i INTEGER)
+
+statement ok
+ALTER TABLE year_tz SET SORTED BY (year(ts), i)
+
+statement ok
+INSERT INTO year_tz VALUES (TIMESTAMP '2024-12-31 21:00', 1), (TIMESTAMP '2025-01-01 01:00', 0)
+
+statement ok
+INSERT INTO year_tz VALUES (TIMESTAMP '2024-06-01 00:00', 5), (TIMESTAMP '2025-03-01 00:00', 4)
+
+statement ok
+ALTER TABLE year_tz ALTER ts TYPE TIMESTAMPTZ
+
+statement ok
+INSERT INTO year_tz VALUES (TIMESTAMPTZ '2025-01-01 00:30+00', 3), (TIMESTAMPTZ '2025-06-01 00:00+00', 2)
+
+statement ok
+INSERT INTO year_tz VALUES (TIMESTAMPTZ '2024-12-31 23:00+00', 6)
+
+query II
+SELECT memory.sort_ids('year_tz'), memory.current_sort_files('year_tz')
+----
+[2, 0, 2]	2
+
+statement ok
+RESET TimeZone
+
+# every retype of a key column starts a spec, also one that keeps the order of the values
+statement ok
+CREATE TABLE widened(i INTEGER, d DATE)
+
+statement ok
+ALTER TABLE widened SET SORTED BY (day(d), i)
+
+statement ok
+INSERT INTO widened VALUES (1, DATE '2024-01-02'), (2, DATE '2024-01-01')
+
+statement ok
+ALTER TABLE widened ALTER i TYPE BIGINT
+
+statement ok
+ALTER TABLE widened ALTER d TYPE TIMESTAMP
+
+statement ok
+INSERT INTO widened VALUES (3, TIMESTAMP '2024-01-02'), (4, TIMESTAMP '2024-01-01')
+
+query II
+SELECT memory.sort_ids('widened'), memory.current_sort_files('widened')
+----
+[2, 0, 3]	1
+
+# a retype of a column that is no key of the sort keeps the spec
+statement ok
+CREATE TABLE other_column(k INTEGER, v INTEGER)
+
+statement ok
+ALTER TABLE other_column SET SORTED BY (k)
+
+statement ok
+INSERT INTO other_column VALUES (2, 1), (1, 2)
+
+statement ok
+ALTER TABLE other_column ALTER v TYPE BIGINT
+
+statement ok
+INSERT INTO other_column VALUES (4, 1), (3, 2)
+
+query II
+SELECT memory.sort_ids('other_column'), memory.current_sort_files('other_column')
+----
+[1, 0, 1]	2
+
+# two retypes and a rename in one transaction each record a spec, and the insert after them writes the last one
+statement ok
+CREATE TABLE in_transaction(i SMALLINT)
+
+statement ok
+ALTER TABLE in_transaction SET SORTED BY (i)
+
+statement ok
+INSERT INTO in_transaction VALUES (2), (1)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE in_transaction ALTER i TYPE INTEGER
+
+statement ok
+ALTER TABLE in_transaction ALTER i TYPE BIGINT
+
+statement ok
+ALTER TABLE in_transaction RENAME COLUMN i TO j
+
+statement ok
+INSERT INTO in_transaction VALUES (4), (3)
+
+statement ok
+COMMIT
+
+query II
+SELECT memory.sort_ids('in_transaction'), memory.current_sort_files('in_transaction')
+----
+[2, 0, 4]	1
+
+# a spec set again with the committed fields after a retype in one transaction is a new spec as well, also when the
+# sort was reset before the retype
+statement ok
+CREATE TABLE reset_retype(i INTEGER)
+
+statement ok
+ALTER TABLE reset_retype SET SORTED BY (i)
+
+statement ok
+INSERT INTO reset_retype VALUES (2), (1)
+
+statement ok
+BEGIN
+
+statement ok
+ALTER TABLE reset_retype RESET SORTED BY
+
+statement ok
+ALTER TABLE reset_retype ALTER i TYPE BIGINT
+
+statement ok
+ALTER TABLE reset_retype SET SORTED BY (i)
+
+statement ok
+INSERT INTO reset_retype VALUES (4), (3)
+
+statement ok
+COMMIT
+
+query II
+SELECT memory.sort_ids('reset_retype'), memory.current_sort_files('reset_retype')
+----
+[2, 0, 2]	1
+
+# the files written before a list or map sort column was widened are merged among themselves, sorted by the spec they
+# were written with
+statement ok
+CREATE TABLE widened_nested(l INTEGER[], m MAP(VARCHAR, INTEGER))
+
+statement ok
+ALTER TABLE widened_nested SET SORTED BY (l, m)
+
+statement ok
+INSERT INTO widened_nested VALUES ([3], map {'k': 1}), ([1], map {'k': 2})
+
+statement ok
+INSERT INTO widened_nested VALUES ([2], map {'k': 1}), ([1], map {'k': 1})
+
+statement ok
+ALTER TABLE widened_nested ALTER l TYPE BIGINT[]
+
+statement ok
+ALTER TABLE widened_nested ALTER m TYPE MAP(VARCHAR, BIGINT)
+
+query II
+SELECT files_processed, files_created FROM ducklake_merge_adjacent_files('dl', 'widened_nested')
+----
+2	1
+
+query II
+SELECT l, m FROM widened_nested
+----
+[1]	{k=1}
+[1]	{k=2}
+[2]	{k=1}
+[3]	{k=1}
+
+# a sort key that is not a partition key does not restrict the retype and starts no spec
+statement ok
+CREATE TABLE expression_key(i BIGINT)
+
+statement ok
+ALTER TABLE expression_key SET SORTED BY (i + 1)
+
+statement ok
+INSERT INTO expression_key VALUES (2), (1)
+
+statement ok
+ALTER TABLE expression_key ALTER i TYPE HUGEINT
+
+statement ok
+INSERT INTO expression_key VALUES (4), (3)
+
+query I
+SELECT memory.sort_ids('expression_key')
+----
+[0, 2, 1]
+
+# rows inlined before the retype are sorted by the old type of the key column, so their flushed file records no sort id
+statement ok
+CREATE TABLE inlined(b INTEGER, k INTEGER)
+
+statement ok
+CALL dl.set_option('data_inlining_row_limit', 1000, table_name => 'inlined')
+
+statement ok
+ALTER TABLE inlined SET SORTED BY (b, k)
+
+statement ok
+INSERT INTO inlined SELECT 30 - i, i FROM range(30) r(i)
+
+statement ok
+ALTER TABLE inlined ALTER b TYPE BIGINT
+
+statement ok
+CALL ducklake_flush_inlined_data('dl', table_name => 'inlined')
+
+statement ok
+CALL dl.set_option('data_inlining_row_limit', 0, table_name => 'inlined')
+
+statement ok
+INSERT INTO inlined SELECT 90 - i, i FROM range(30, 60) r(i)
+
+query II
+SELECT count(*) FILTER (sort_id IS NULL), count(*) FROM meta.ducklake_data_file f JOIN meta.ducklake_table t USING (table_id)
+WHERE t.table_name = 'inlined' AND f.data_file_id NOT IN (SELECT data_file_id FROM meta.ducklake_file_visibility WHERE is_delete)
+----
+1	2
+
+query I
+SELECT list(k ORDER BY file_row_number) = list(k ORDER BY b, k) FROM inlined GROUP BY k >= 30
+----
+true
+true

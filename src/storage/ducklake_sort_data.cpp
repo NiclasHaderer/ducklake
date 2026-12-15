@@ -11,6 +11,15 @@
 
 namespace duckdb {
 
+bool DuckLakeSort::IsStable() const {
+	return std::all_of(fields.begin(), fields.end(),
+	                   [](const DuckLakeSortFieldInfo &field) { return field.key.has_value(); });
+}
+
+optional_idx DuckLakeSort::WrittenSortId() const {
+	return IsStable() ? optional_idx(sort_id) : optional_idx();
+}
+
 //! Replace the column references of a sort expression with the inlined column of the same field
 static void MapToInlinedColumns(unique_ptr<ParsedExpression> &expr, const DuckLakeTableEntry &current_table,
                                 const DuckLakeTableEntry &inlined_table) {

@@ -22,6 +22,8 @@
 #include "storage/ducklake_inlined_data.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
 #include "duckdb/common/enums/order_type.hpp"
+#include "duckdb/common/optional.hpp"
+#include "storage/ducklake_partition_data.hpp"
 
 namespace duckdb {
 struct DuckLakeVariantStatsInfo;
@@ -179,6 +181,7 @@ struct DuckLakeFileInfo {
 	optional_idx row_group_count;
 	optional_idx row_id_start;
 	optional_idx partition_id;
+	optional_idx sort_id;
 	optional_idx begin_snapshot;
 	optional_idx max_partial_file_snapshot;
 	string encryption_key;
@@ -260,9 +263,18 @@ struct DuckLakeSortFieldInfo {
 	string dialect;
 	OrderType sort_direction;
 	OrderByNullType null_order;
+	//! The column and transform of an expression written as a partition key. The sort evaluates it as the partition
+	//! key, not as SQL, so it orders the same in every session and follows its column through renames.
+	optional<DuckLakePartitionField> key;
 	bool operator==(const DuckLakeSortFieldInfo &new_field) const {
-		return expression == new_field.expression && dialect == new_field.dialect &&
-		       sort_direction == new_field.sort_direction && null_order == new_field.null_order;
+		if (dialect != new_field.dialect || sort_direction != new_field.sort_direction ||
+		    null_order != new_field.null_order) {
+			return false;
+		}
+		if (key || new_field.key) {
+			return key == new_field.key;
+		}
+		return expression == new_field.expression;
 	}
 };
 
@@ -270,6 +282,8 @@ struct DuckLakeSortInfo {
 	optional_idx id;
 	TableIndex table_id;
 	vector<DuckLakeSortFieldInfo> fields;
+	//! Replaces the current spec even if it has the same fields, as after a retype of a key column
+	bool replaces_equal_spec = false;
 	bool operator==(const DuckLakeSortInfo &new_sort) const {
 		return table_id == new_sort.table_id && fields == new_sort.fields;
 	}

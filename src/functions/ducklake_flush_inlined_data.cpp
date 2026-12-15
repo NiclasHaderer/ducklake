@@ -43,10 +43,11 @@ namespace duckdb {
 //===--------------------------------------------------------------------===//
 DuckLakeFlushData::DuckLakeFlushData(PhysicalPlan &physical_plan, const vector<LogicalType> &types,
                                      DuckLakeTableEntry &table, DuckLakeInlinedTableInfo inlined_table_p,
-                                     string encryption_key_p, optional_idx partition_id, PhysicalOperator &child)
+                                     string encryption_key_p, optional_idx partition_id, optional_idx sort_id,
+                                     PhysicalOperator &child)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, types, 0), table(table),
       inlined_table(std::move(inlined_table_p)), encryption_key(std::move(encryption_key_p)),
-      partition_id(partition_id) {
+      partition_id(partition_id), sort_id(sort_id) {
 	children.push_back(child);
 }
 
@@ -76,7 +77,7 @@ unique_ptr<GlobalSinkState> DuckLakeFlushData::GetGlobalSinkState(ClientContext 
 
 SinkResultType DuckLakeFlushData::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &global_state = input.global_state.Cast<DuckLakeInsertGlobalState>();
-	DuckLakeInsert::AddWrittenFiles(global_state, chunk, encryption_key, partition_id, true);
+	DuckLakeInsert::AddWrittenFiles(global_state, chunk, encryption_key, partition_id, sort_id, true);
 	return SinkResultType::NEED_MORE_INPUT;
 }
 
@@ -203,12 +204,13 @@ public:
 	DuckLakeInlinedTableInfo inlined_table;
 	string encryption_key;
 	optional_idx partition_id;
+	optional_idx sort_id;
 
 public:
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override {
 		auto &child = planner.CreatePlan(*children[0]);
 		return planner.Make<DuckLakeFlushData>(types, table, std::move(inlined_table), std::move(encryption_key),
-		                                       partition_id, child);
+		                                       partition_id, sort_id, child);
 	}
 
 	string GetName() const override {
@@ -235,24 +237,40 @@ public:
 //// Compaction Command Generator
 ////===--------------------------------------------------------------------===//
 static string GetFlushSortOrderSQL(ClientContext &context, DuckLakeCatalog &catalog, DuckLakeTransaction &transaction,
-                                   Binder &binder, const DuckLakeTableEntry &table) {
+                                   Binder &binder, const DuckLakeTableEntry &table, optional_ptr<DuckLakeSort> &sort) {
 	// use the latest sort setting, including one set earlier in this transaction
 	auto &latest_table = DuckLakeCompactor::GetLatestTableEntry(catalog, transaction, table);
 	auto sort_data = latest_table.GetSortData();
 	if (!sort_data) {
 		return string();
 	}
-	auto orders = DuckLakeCompactor::ParseSortOrders(*sort_data);
 	// bind in the user context so an invalid sort reports the same error as an insert
 	auto bound_orders = DuckLakeCompactor::BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(),
-	                                                      latest_table.name, binder.GenerateTableIndex(), orders);
+	                                                      latest_table.GetFieldData(), latest_table.name,
+	                                                      binder.GenerateTableIndex(), *sort_data);
 	for (auto &order : bound_orders) {
 		if (order.expression->IsVolatile()) {
 			// a volatile key has no stable order to sort the flushed rows by
 			return string();
 		}
 	}
-	return DuckLakeSort::BuildSortOrderSQL(context, bound_orders, latest_table, table);
+	auto sort_order_sql = DuckLakeSort::BuildSortOrderSQL(context, bound_orders, latest_table, table);
+	if (sort_order_sql.empty()) {
+		return sort_order_sql;
+	}
+	for (auto &field : sort_data->fields) {
+		if (!field.key) {
+			continue;
+		}
+		auto inlined_field = table.GetFieldId(field.key->field_id);
+		if (inlined_field && inlined_field->Type() != latest_table.GetFieldId(field.key->field_id)->Type()) {
+			// the rows were inlined before a retype of the key column, so they are sorted by its old type, which the
+			// current spec does not describe
+			return sort_order_sql;
+		}
+	}
+	sort = sort_data;
+	return sort_order_sql;
 }
 
 static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, DuckLakeCatalog &catalog,
@@ -265,7 +283,8 @@ static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, 
 	}
 	auto &table = *table_entry;
 
-	auto sort_order_sql = GetFlushSortOrderSQL(context, catalog, transaction, binder, table);
+	optional_ptr<DuckLakeSort> sort;
+	auto sort_order_sql = GetFlushSortOrderSQL(context, catalog, transaction, binder, table, sort);
 	optional_idx partition_id;
 	auto partition_data = table.GetPartitionData();
 	if (partition_data) {
@@ -284,11 +303,13 @@ static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, 
 	    copy);
 
 	copy->table_index = binder.GenerateTableIndex();
+	auto sort_id = DuckLakeInsert::PreserveSortedOrder(*copy, sort);
 	copy->children.push_back(std::move(root));
 
 	// followed by the compaction operator (that writes the results back to the
 	auto compaction = make_uniq<DuckLakeLogicalFlush>(binder.GenerateTableIndex(), table, inlined_table,
 	                                                  std::move(copy_input.encryption_key), partition_id);
+	compaction->sort_id = sort_id;
 	compaction->children.push_back(std::move(copy));
 	return std::move(compaction);
 }
