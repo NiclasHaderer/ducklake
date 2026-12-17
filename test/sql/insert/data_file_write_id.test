@@ -112,33 +112,6 @@ SELECT count(*), count(DISTINCT write_id), bool_and(write_id = (SELECT min(data_
 ----
 3	1	true
 
-statement ok
-ALTER TABLE p SET SORTED BY (i)
-
-statement ok
-INSERT INTO p VALUES (1, 5), (1, 4), (2, 7), (2, 6)
-
-query II
-SELECT count(*), count(write_id) FROM meta.ducklake_data_file JOIN meta.ducklake_table USING (table_id)
-WHERE table_name = 'p' AND sort_id IS NOT NULL
-----
-2	0
-
-statement ok
-CALL dl.set_option('data_inlining_row_limit', 100, table_name => 'p')
-
-statement ok
-INSERT INTO p VALUES (1, 9), (1, 8), (2, 11), (2, 10)
-
-statement ok
-CALL ducklake_flush_inlined_data('dl', table_name => 'p')
-
-query II
-SELECT count(*), count(write_id) FROM meta.ducklake_data_file JOIN meta.ducklake_table USING (table_id)
-WHERE table_name = 'p' AND sort_id IS NOT NULL
-----
-4	0
-
 # a compaction is a write of its own
 statement ok
 SET ducklake_target_file_size = '512MB'
@@ -213,8 +186,8 @@ SELECT count(*), count(DISTINCT write_id) FROM meta.ducklake_data_file JOIN meta
 ----
 2	2
 
-# compaction can remove the first committed file without changing the write_id of surviving files
+# every write_id is the data_file_id of the first file of its write
 query I
-SELECT bool_and(write_id <= first_file) FROM (SELECT write_id, min(data_file_id) AS first_file FROM meta.ducklake_data_file WHERE write_id IS NOT NULL GROUP BY write_id)
+SELECT bool_and(write_id = first_file) FROM (SELECT write_id, min(data_file_id) AS first_file FROM meta.ducklake_data_file WHERE write_id IS NOT NULL GROUP BY write_id)
 ----
 true

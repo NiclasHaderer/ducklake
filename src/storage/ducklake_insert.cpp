@@ -77,13 +77,9 @@ DuckLakeInsert::DuckLakeInsert(PhysicalPlan &physical_plan, const vector<Logical
 //===--------------------------------------------------------------------===//
 // States
 //===--------------------------------------------------------------------===//
-DuckLakeInsertGlobalState::DuckLakeInsertGlobalState(ClientContext &context, DuckLakeTableEntry &table,
-                                                     const PhysicalOperator &copy)
-    : table(table), total_insert_count(0), not_null_fields(table.GetNotNullFields()) {
-	// Sorting inside COPY can produce overlapping runs, so these files cannot share an ordered write id.
-	if (copy.type != PhysicalOperatorType::COPY_TO_FILE || copy.Cast<PhysicalCopyToFile>().order_columns.empty()) {
-		write_id = DuckLakeTransaction::Get(context, table.catalog).GetLocalCatalogId();
-	}
+DuckLakeInsertGlobalState::DuckLakeInsertGlobalState(ClientContext &context, DuckLakeTableEntry &table)
+    : table(table), write_id(DuckLakeTransaction::Get(context, table.catalog).GetLocalCatalogId()),
+      total_insert_count(0), not_null_fields(table.GetNotNullFields()) {
 }
 
 unique_ptr<GlobalSinkState> DuckLakeInsert::GetGlobalSinkState(ClientContext &context) const {
@@ -104,7 +100,7 @@ unique_ptr<GlobalSinkState> DuckLakeInsert::GetGlobalSinkState(ClientContext &co
 		// INSERT INTO
 		table_ptr = table;
 	}
-	return make_uniq<DuckLakeInsertGlobalState>(context, *table_ptr, children[0].get());
+	return make_uniq<DuckLakeInsertGlobalState>(context, *table_ptr);
 }
 
 //===--------------------------------------------------------------------===//

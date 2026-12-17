@@ -38,11 +38,11 @@ enum class InsertVirtualColumns { NONE, WRITE_ROW_ID, WRITE_ROW_ID_AND_SNAPSHOT_
 
 class DuckLakeInsertGlobalState : public GlobalSinkState {
 public:
-	DuckLakeInsertGlobalState(ClientContext &context, DuckLakeTableEntry &table, const PhysicalOperator &copy);
+	DuckLakeInsertGlobalState(ClientContext &context, DuckLakeTableEntry &table);
 
 	DuckLakeTableEntry &table;
-	//! The transaction-local id of this write, absent when COPY emits separate sorted runs
-	optional_idx write_id;
+	//! The transaction-local id of this write, see DuckLakeDataFile::write_id
+	idx_t write_id;
 	vector<DuckLakeDataFile> written_files;
 	vector<string> empty_files;
 	idx_t total_insert_count;
