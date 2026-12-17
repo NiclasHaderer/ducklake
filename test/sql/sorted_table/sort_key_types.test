@@ -1,5 +1,5 @@
 # name: test/sql/sorted_table/sort_key_types.test
-# description: a column is a sort key only when its stored values sort like ORDER BY on it and keep doing so across schema changes of the column; other columns are sorted by as SQL and their files record no sort id
+# description: Stable column keys use DuckDB comparison semantics and binary string ordering
 # group: [sorted_table]
 
 require ducklake
@@ -29,9 +29,9 @@ CREATE MACRO memory.current_sort_keys(tbl) AS TABLE
 	SELECT column_id, transform FROM meta.ducklake_sort_expression JOIN meta.ducklake_sort_info USING (sort_id, table_id)
 	WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility) AND table_id = (SELECT max(table_id) FROM meta.ducklake_table WHERE table_name = tbl)
 
-# the raw value of each column orders the rows differently from ORDER BY on it, or holds a struct
 statement ok
-CREATE TABLE memory.excluded_src AS SELECT * FROM (VALUES
+CREATE TABLE memory.comparison_src AS SELECT *,
+ {'v': [var], 's': CASE WHEN id % 2 = 0 THEN 'a' ELSE 'B' END}::VARIANT AS var_nested FROM (VALUES
  (1, TIMETZ '23:00:00-05',INTERVAL '1 month', 2::VARIANT, {'t': INTERVAL '1 month'}, [TIMETZ '23:00:00-05'], MAP {'k': INTERVAL '1 month'}, [{'x': 5}], MAP {'k': {'x': 5}}),
  (2, TIMETZ '01:00:00+14',INTERVAL '31 days', 1.5::DOUBLE::VARIANT, {'t': INTERVAL '31 days'}, [TIMETZ '01:00:00+14'], MAP {'k': INTERVAL '31 days'}, [{'x': 4}], MAP {'k': {'x': 4}}),
  (3, TIMETZ '00:00:00+00',INTERVAL '1 day', 'a'::VARIANT, {'t': INTERVAL '1 day'}, [TIMETZ '00:00:00+00'], MAP {'k': INTERVAL '1 day'}, [{'x': 3}], MAP {'k': {'x': 3}}),
@@ -39,16 +39,16 @@ CREATE TABLE memory.excluded_src AS SELECT * FROM (VALUES
  (5, TIMETZ '12:00:00+01',INTERVAL '25 hours', 10::INTEGER::VARIANT, {'t': INTERVAL '25 hours'}, [TIMETZ '12:00:00+01'], MAP {'k': INTERVAL '25 hours'}, [{'x': 1}], MAP {'k': {'x': 1}})
 ) v(id, ttz, iv, var, st, l, m, struct_list, struct_map)
 
-foreach col ttz iv var st l m struct_list struct_map
+foreach col ttz iv st l m struct_list struct_map
 
 statement ok
-CREATE TABLE excluded_{col} AS SELECT * FROM memory.excluded_src LIMIT 0
+CREATE TABLE excluded_{col} AS SELECT * FROM memory.comparison_src LIMIT 0
 
 statement ok
 ALTER TABLE excluded_{col} SET SORTED BY ({col}, id)
 
 statement ok
-INSERT INTO excluded_{col} SELECT * FROM memory.excluded_src
+INSERT INTO excluded_{col} SELECT * FROM memory.comparison_src
 
 query I
 SELECT memory.sorted_file_count('excluded_{col}')
@@ -62,11 +62,91 @@ true	NULL
 false	identity
 
 query I
-SELECT list(id ORDER BY file_row_number) = (SELECT list(id ORDER BY {col}, id) FROM memory.excluded_src) FROM excluded_{col}
+SELECT list(id ORDER BY file_row_number) = (SELECT list(id ORDER BY {col}, id) FROM memory.comparison_src) FROM excluded_{col}
 ----
 true
 
 endloop
+
+foreach col var var_nested
+
+foreach direction ASC DESC
+
+statement ok
+CREATE TABLE normalized_{col}_{direction} AS SELECT id, {col} AS k FROM memory.comparison_src LIMIT 0;
+ALTER TABLE normalized_{col}_{direction} SET SORTED BY (k {direction} NULLS FIRST, id DESC);
+SET default_collation = 'nocase';
+INSERT INTO normalized_{col}_{direction} SELECT id, {col} FROM memory.comparison_src;
+INSERT INTO normalized_{col}_{direction} SELECT id, {col} FROM memory.comparison_src;
+SET default_collation = 'binary';
+
+query II
+SELECT memory.sorted_file_count('normalized_{col}_{direction}'), bool_and(ordered)
+FROM (SELECT list(id ORDER BY file_row_number) = list(id ORDER BY k {direction} NULLS FIRST, id DESC) AS ordered
+      FROM normalized_{col}_{direction} GROUP BY filename)
+----
+2	true
+
+statement ok
+SET default_collation = 'nocase';
+CALL ducklake_merge_adjacent_files('dl', 'normalized_{col}_{direction}');
+SET default_collation = 'binary';
+
+query III
+SELECT count(*), memory.sorted_file_count('normalized_{col}_{direction}'),
+       list(id ORDER BY file_row_number) = list(id ORDER BY k {direction} NULLS FIRST, id DESC)
+FROM normalized_{col}_{direction}
+----
+10	1	true
+
+statement ok
+CALL dl.set_option('data_inlining_row_limit', 100, table_name => 'normalized_{col}_{direction}');
+SET default_collation = 'nocase';
+INSERT INTO normalized_{col}_{direction} SELECT id, {col} FROM memory.comparison_src;
+INSERT INTO normalized_{col}_{direction} VALUES (6, NULL);
+CALL ducklake_flush_inlined_data('dl', table_name => 'normalized_{col}_{direction}');
+SET default_collation = 'binary';
+
+query II
+SELECT memory.sorted_file_count('normalized_{col}_{direction}'), bool_and(ordered)
+FROM (SELECT list(id ORDER BY file_row_number) = list(id ORDER BY k {direction} NULLS FIRST, id DESC) AS ordered
+      FROM normalized_{col}_{direction} GROUP BY filename)
+----
+2	true
+
+statement ok
+DELETE FROM normalized_{col}_{direction} WHERE id = 2;
+SET default_collation = 'nocase';
+CALL ducklake_rewrite_data_files('dl', 'normalized_{col}_{direction}', delete_threshold => 0);
+SET default_collation = 'binary';
+
+query III
+SELECT sum(rows), memory.sorted_file_count('normalized_{col}_{direction}'), bool_and(ordered)
+FROM (SELECT count(*) AS rows, list(id ORDER BY file_row_number) = list(id ORDER BY k {direction} NULLS FIRST, id DESC) AS ordered
+      FROM normalized_{col}_{direction} GROUP BY filename)
+----
+13	1	true
+
+endloop
+
+endloop
+
+statement ok
+CREATE TABLE partitioned_variant(p INTEGER, v VARIANT, id INTEGER);
+ALTER TABLE partitioned_variant SET PARTITIONED BY (p);
+ALTER TABLE partitioned_variant SET SORTED BY (v, id DESC);
+INSERT INTO partitioned_variant SELECT id % 2, var_nested, id FROM memory.comparison_src;
+CALL dl.set_option('data_inlining_row_limit', 100, table_name => 'partitioned_variant');
+INSERT INTO partitioned_variant SELECT id % 2, var_nested, id FROM memory.comparison_src;
+CALL ducklake_flush_inlined_data('dl', table_name => 'partitioned_variant');
+CALL ducklake_merge_adjacent_files('dl', 'partitioned_variant');
+
+query III
+SELECT sum(rows), memory.sorted_file_count('partitioned_variant'), bool_and(ordered)
+FROM (SELECT count(*) AS rows, list(id ORDER BY file_row_number) = list(id ORDER BY v, id DESC) AS ordered
+      FROM partitioned_variant GROUP BY filename)
+----
+10	2	true
 
 # a column of any other type is a key
 statement ok
@@ -77,7 +157,7 @@ CREATE TABLE memory.stable_src AS SELECT * FROM (VALUES
 ) v(id, ti, si, i, bi, hi, uti, ubi, dec, wide_dec, f, d, s, bl, u, dt, ts, tstz, bo, m, il, sl)
 
 # that includes a map or list of such types, which has no fields that could be added or dropped
-foreach col ti si i bi hi uti ubi dec wide_dec f d s bl u dt ts tstz bo m il sl
+foreach col ti si i bi uti ubi dec wide_dec f d s bl u dt ts tstz bo m il sl
 
 statement ok
 CREATE TABLE stable_{col} AS SELECT * FROM memory.stable_src LIMIT 0
@@ -86,7 +166,13 @@ statement ok
 ALTER TABLE stable_{col} SET SORTED BY ({col}, id)
 
 statement ok
+SET default_collation = 'nocase'
+
+statement ok
 INSERT INTO stable_{col} SELECT * FROM memory.stable_src
+
+statement ok
+SET default_collation = 'binary'
 
 query I
 SELECT memory.sorted_file_count('stable_{col}')
@@ -104,6 +190,51 @@ SELECT list(id ORDER BY file_row_number) = (SELECT list(id ORDER BY {col}, id) F
 true
 
 endloop
+
+foreach type HUGEINT UHUGEINT
+
+statement ok
+CREATE TABLE wide_{type}(k {type}, id INTEGER);
+ALTER TABLE wide_{type} SET SORTED BY (k, id);
+INSERT INTO wide_{type} VALUES (9007199254740992, 2), (9007199254740993, 1);
+
+query II
+SELECT memory.sorted_file_count('wide_{type}'), count(DISTINCT k) FROM wide_{type}
+----
+0	1
+
+statement ok
+CREATE TABLE retyped_{type}(k UBIGINT, id INTEGER);
+ALTER TABLE retyped_{type} SET SORTED BY (k, id);
+INSERT INTO retyped_{type} VALUES (2, 2), (1, 1);
+BEGIN;
+ALTER TABLE retyped_{type} ALTER k TYPE {type};
+ALTER TABLE retyped_{type} RENAME COLUMN k TO widened;
+INSERT INTO retyped_{type} VALUES (9007199254740992, 4), (9007199254740993, 3);
+COMMIT;
+
+query II
+SELECT count(*), count(sort_id) FROM meta.ducklake_data_file
+WHERE table_id = (SELECT table_id FROM meta.ducklake_table WHERE table_name = 'retyped_{type}')
+----
+2	1
+
+query II
+SELECT count(*), count(column_id) FROM memory.current_sort_keys('retyped_{type}')
+----
+2	1
+
+endloop
+
+statement ok
+CREATE TABLE hour_ttz(t TIMETZ, id INTEGER);
+ALTER TABLE hour_ttz SET SORTED BY (hour(t));
+INSERT INTO hour_ttz VALUES (TIMETZ '23:00:00-05', 1), (TIMETZ '10:00:00+00', 2);
+
+query I
+SELECT memory.sorted_file_count('hour_ttz')
+----
+0
 
 # dropping a field changes the order of a struct, so a struct column is never a key, before or after
 statement ok
@@ -137,8 +268,6 @@ SELECT id FROM st WHERE id > 3 ORDER BY file_row_number
 5
 4
 
-# an untyped NULL element can be retyped to an INTERVAL, so its list is not a key, and neither is a map with a key
-# or a list with an element that is not one
 statement ok
 CREATE TABLE elements AS SELECT [NULL] AS null_list, MAP {INTERVAL '1 day': 1} AS interval_key, [1::VARIANT] AS variant_list LIMIT 0
 
@@ -148,4 +277,4 @@ ALTER TABLE elements SET SORTED BY (null_list, interval_key, variant_list)
 query II
 SELECT count(*) FILTER (column_id IS NOT NULL), count(*) FROM memory.current_sort_keys('elements')
 ----
-0	3
+1	3

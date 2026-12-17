@@ -11,6 +11,7 @@
 #include "storage/ducklake_transaction.hpp"
 
 #include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -693,6 +694,20 @@ bool DuckLakeTableEntry::BucketTypesChanged(DuckLakeTransaction &transaction, Du
 	return BucketTypeChanged(*table.partition_data, committed_entry->Cast<DuckLakeTableEntry>(), table);
 }
 
+//! Struct fields can change without changing the column id. Parquet rounds 128-bit integers and INTERVAL and wraps
+//! TIMETZ into a UTC day, which can change ordering or ties. Untyped NULL elements can acquire one of these types.
+static bool IsSortKeyType(const LogicalType &type, DuckLakeTransformType transform) {
+	if (transform != DuckLakeTransformType::IDENTITY) {
+		// Implicit casts from non-temporal types can depend on session settings.
+		return type.IsTemporal() && type.id() != LogicalTypeId::TIME_TZ;
+	}
+	return !TypeVisitor::Contains(type, [](const LogicalType &child) {
+		return child.id() == LogicalTypeId::STRUCT || child.id() == LogicalTypeId::SQLNULL ||
+		       child.id() == LogicalTypeId::TIME_TZ || child.id() == LogicalTypeId::INTERVAL ||
+		       child.id() == LogicalTypeId::HUGEINT || child.id() == LogicalTypeId::UHUGEINT;
+	});
+}
+
 //! Whether a key column of a stable sort spec has another type in the two tables
 static bool SortKeyRetyped(const DuckLakeSort &sort, const DuckLakeTableEntry &before,
                            const DuckLakeTableEntry &after) {
@@ -1189,6 +1204,11 @@ unique_ptr<CatalogEntry> DuckLakeTableEntry::AlterColumnType(DuckLakeTransaction
 	}
 	auto &sort = result->sort_data;
 	if (sort && SortKeyRetyped(*sort, *this, *result)) {
+		for (auto &field : sort->fields) {
+			if (!IsSortKeyType(result->GetFieldId(field.key->field_id)->Type(), field.key->transform.type)) {
+				field.key = nullopt;
+			}
+		}
 		// a cast can order values differently, so files written before keep their rows under the old spec
 		sort->sort_id = transaction.GetLocalCatalogId();
 		sort->local_sort_id = sort->sort_id;
@@ -1359,28 +1379,6 @@ static bool RejectsPartitionKey(std::exception &ex) {
 	return error.Type() == ExceptionType::INVALID_INPUT || error.Type() == ExceptionType::NOT_IMPLEMENTED;
 }
 
-//! Whether a column of the type can be a sort key by itself. A key sorts by the stored value, while ORDER BY wraps
-//! TIMETZ and INTERVAL (and VARIANT, which is nested) in a comparison function (CollationBinding), so files sorted by
-//! the key would not be in the SQL order of the column. That binding cannot be asked instead, because for VARCHAR it
-//! applies the session default_collation, which keys ignore on purpose. A list or map is a key when its elements are:
-//! it has no fields, so its order never changes once a file is written. A struct never is: dropping or adding a
-//! field keeps the field id but changes the order, so files written before would wrongly share the spec. An untyped
-//! NULL element can still be retyped to TIMETZ or INTERVAL.
-static bool IsColumnKeyType(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::LIST:
-		return IsColumnKeyType(ListType::GetChildType(type));
-	case LogicalTypeId::MAP:
-		return IsColumnKeyType(MapType::KeyType(type)) && IsColumnKeyType(MapType::ValueType(type));
-	case LogicalTypeId::TIME_TZ:
-	case LogicalTypeId::INTERVAL:
-	case LogicalTypeId::SQLNULL:
-		return false;
-	default:
-		return !type.IsNested();
-	}
-}
-
 optional<DuckLakePartitionField> DuckLakeTableEntry::GetSortKey(
     optional_ptr<ClientContext> context, ParsedExpression &expr,
     const std::function<optional<pair<FieldIndex, LogicalType>>(const Identifier &)> &find_column) {
@@ -1406,8 +1404,7 @@ optional<DuckLakePartitionField> DuckLakeTableEntry::GetSortKey(
 		return nullopt;
 	}
 	auto column = find_column(column_name);
-	if (!column || column->second.id() == LogicalTypeId::SQLNULL ||
-	    (key.transform.type == DuckLakeTransformType::IDENTITY && !IsColumnKeyType(column->second))) {
+	if (!column || !IsSortKeyType(column->second, key.transform.type)) {
 		return nullopt;
 	}
 	key.field_id = column->first;

@@ -1,5 +1,5 @@
 # name: test/sql/migration/v20_data_file_order_migration.test
-# description: a 2.0-dev1 catalog without the columns that record the order of the data files and the sort keys written as partition keys gains them in a migration
+# description: Migration from 1.1 converts sort keys and resumes an interrupted sort-key conversion
 # group: [migration]
 
 require ducklake
@@ -12,34 +12,19 @@ test-env DATA_PATH {TEST_DIR}
 
 statement ok
 ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
-    DATA_INLINING_ROW_LIMIT 0)
+    DATA_INLINING_ROW_LIMIT 0, DUCKLAKE_VERSION '1.1')
 
 statement ok
-CREATE TABLE dl.t (i INTEGER, ts TIMESTAMP)
+CREATE TABLE dl.t (i INTEGER, ts TIMESTAMP, v VARIANT DEFAULT 0)
 
 statement ok
-ALTER TABLE dl.t SET SORTED BY (year(ts), i)
+ALTER TABLE dl.t SET SORTED BY (year(ts), v, i)
 
 statement ok
-INSERT INTO dl.t VALUES (2, TIMESTAMP '2024-01-01'), (1, TIMESTAMP '2024-01-01')
-
-# the catalog of a build that writes 2.0-dev1 without these columns
-statement ok
-ALTER TABLE meta.ducklake_data_file DROP COLUMN sort_id
-
-statement ok
-ALTER TABLE meta.ducklake_sort_expression DROP COLUMN column_id
-
-statement ok
-ALTER TABLE meta.ducklake_sort_expression DROP COLUMN transform
+INSERT INTO dl.t (i, ts) VALUES (2, TIMESTAMP '2024-01-01'), (1, TIMESTAMP '2024-01-01')
 
 statement ok
 DETACH dl
-
-statement error
-ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta')
-----
-the catalog lacks the column sort_id of ducklake_data_file
 
 statement ok
 ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_files', METADATA_CATALOG 'meta',
@@ -57,46 +42,7 @@ SELECT sort_key_index, column_id IS NOT NULL, transform FROM meta.ducklake_sort_
 ----
 0	true	year
 1	true	identity
-
-statement ok
-INSERT INTO dl.t VALUES (4, TIMESTAMP '2024-01-01'), (3, TIMESTAMP '2024-01-01')
-
-query II
-SELECT count(*), count(sort_id) FROM meta.ducklake_data_file
-----
-2	1
-
-query I
-SELECT i FROM dl.t ORDER BY i
-----
-1
-2
-3
-4
-
-# a sort set after the migration writes its keys into the columns the migration added
-statement ok
-ALTER TABLE dl.t SET SORTED BY (i DESC)
-
-statement ok
-INSERT INTO dl.t VALUES (5, TIMESTAMP '2024-01-01'), (6, TIMESTAMP '2024-01-01')
-
-query IIT
-SELECT sort_key_index, column_id IS NOT NULL, transform FROM meta.ducklake_sort_expression
-WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility) ORDER BY sort_key_index
-----
-0	true	identity
-
-query I
-SELECT count(*) FROM meta.ducklake_data_file
-WHERE sort_id = (SELECT sort_id FROM meta.ducklake_sort_info WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility))
-----
-1
-
-query I
-SELECT list(i ORDER BY file_row_number) FROM dl.t WHERE i >= 5
-----
-[6, 5]
+2	true	identity
 
 # a migration that stopped while it filled the column ids starts the step over, here with the first keys filled
 statement ok
@@ -124,24 +70,22 @@ query IIT
 SELECT sort_key_index, column_id IS NOT NULL, transform FROM meta.ducklake_sort_expression
 WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility) ORDER BY sort_key_index
 ----
-0	true	identity
+0	true	year
+1	true	identity
+2	true	identity
 
 statement ok
-ALTER TABLE dl.t SET SORTED BY (i)
+INSERT INTO dl.t (i, ts) VALUES (4, TIMESTAMP '2024-01-01'), (3, TIMESTAMP '2024-01-01')
 
-statement ok
-INSERT INTO dl.t VALUES (8, TIMESTAMP '2024-01-01'), (7, TIMESTAMP '2024-01-01')
+query II
+SELECT count(*), count(sort_id) FROM meta.ducklake_data_file
+----
+2	1
 
 query I
-SELECT count(*) FROM meta.ducklake_data_file
-WHERE sort_id = (SELECT sort_id FROM meta.ducklake_sort_info WHERE sort_id NOT IN (SELECT sort_id FROM meta.ducklake_sort_visibility))
+SELECT list(i ORDER BY file_row_number) FROM dl.t WHERE i >= 3
 ----
-1
-
-query I
-SELECT list(i ORDER BY file_row_number) FROM dl.t WHERE i >= 7
-----
-[7, 8]
+[3, 4]
 
 statement ok
 DETACH dl
@@ -153,4 +97,4 @@ ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl (DATA_PATH '{DATA_PATH}/{BASE_TEST
 query I
 SELECT count(*) FROM dl.t
 ----
-8
+4

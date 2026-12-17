@@ -1229,14 +1229,9 @@ public:
 		string column;
 		string type;
 	};
-	//! The columns 2.0 adds, last in their tables like in a new catalog
-	static const vector<V2_0AddedColumn> &V2_0AddedColumnList();
 	//! The added columns the catalog lacks, probed so an interrupted step resumes
-	struct V2_0AddedColumns {
-		vector<V2_0AddedColumn> missing;
-	};
-	V2_0AddedColumns ProbeV2_0AddedColumns();
-	static string V2_0AddedColumnsSql(const V2_0AddedColumns &added_columns);
+	vector<V2_0AddedColumn> ProbeV2_0AddedColumns();
+	static string V2_0AddedColumnsSql(const vector<V2_0AddedColumn> &added_columns);
 	//! The shape of the catalog against the steps of 2.0, one probe of the metadata schema
 	struct V2_0Layout {
 		V2_0SnapshotAdditions additions;
@@ -1247,7 +1242,7 @@ public:
 		V2_0IdCounter id_counter;
 		V2_0ColumnIdCounter column_id_counter;
 		V2_0SnapshotRemap remap;
-		V2_0AddedColumns added_columns;
+		vector<V2_0AddedColumn> added_columns;
 		V2_0SortKeyColumns sort_key_columns;
 	};
 	V2_0Layout ProbeV2_0Layout();

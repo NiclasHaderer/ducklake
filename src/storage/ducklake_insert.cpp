@@ -1028,17 +1028,18 @@ DuckLakeInsertPipeline DuckLakeInsert::PlanInsertPipeline(
     const ColumnList &columns, const DuckLakeFieldData &field_data, const Identifier &table_name,
     optional_ptr<DuckLakeSort> sort_data, bool sort_on_insert, idx_t data_inlining_row_limit) {
 	DuckLakeInsertPipeline result {plan, nullptr};
-	if (sort_data && sort_on_insert) {
-		PlanInsertSort(context, planner, result, schema, columns, field_data, table_name, *sort_data);
-	}
 	if (data_inlining_row_limit > 0) {
 		auto &inline_data =
 		    planner.Make<DuckLakeInlineData>(result.root.get(), schema.ParentCatalog(), data_inlining_row_limit);
 		result.inline_data = inline_data.Cast<DuckLakeInlineData>();
 		result.root = inline_data;
-		// with sort_on_insert off only the Parquet bound overflow rows are sorted, after inlining
-		if (sort_data && !sort_on_insert) {
-			PlanInsertSort(context, planner, result, schema, columns, field_data, table_name, *sort_data);
+	}
+	if (sort_data && (sort_on_insert || result.inline_data)) {
+		PlanInsertSort(context, planner, result, schema, columns, field_data, table_name, *sort_data);
+		if (result.sort && result.inline_data && sort_on_insert) {
+			for (auto &order : result.root.get().Cast<PhysicalOrder>().orders) {
+				result.inline_data->sort_orders.push_back(order.Copy());
+			}
 		}
 	}
 	return result;

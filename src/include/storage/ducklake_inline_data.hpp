@@ -12,6 +12,7 @@
 #include "duckdb/common/index_vector.hpp"
 #include "storage/ducklake_stats.hpp"
 #include "common/ducklake_data_file.hpp"
+#include "duckdb/planner/bound_result_modifier.hpp"
 
 namespace duckdb {
 class DuckLakeInsert;
@@ -28,6 +29,7 @@ public:
 	Catalog &catalog;
 	idx_t inline_row_limit;
 	optional_ptr<DuckLakeInsert> insert;
+	vector<BoundOrderByNode> sort_orders;
 
 public:
 	unique_ptr<OperatorState> GetOperatorState(ExecutionContext &context) const override;

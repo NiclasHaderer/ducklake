@@ -2530,25 +2530,21 @@ string DuckLakeMetadataManager::V2_0SnapshotRemapSql(const V2_0SnapshotRemap &re
 	return remap.has_table ? string() : GetSnapshotRemapTableStatement(true) + "\n";
 }
 
-const vector<DuckLakeMetadataManager::V2_0AddedColumn> &DuckLakeMetadataManager::V2_0AddedColumnList() {
+vector<DuckLakeMetadataManager::V2_0AddedColumn> DuckLakeMetadataManager::ProbeV2_0AddedColumns() {
 	static const vector<V2_0AddedColumn> COLUMNS = {{"ducklake_data_file", "sort_id", "BIGINT"},
 	                                                {"ducklake_sort_expression", "transform", "VARCHAR"}};
-	return COLUMNS;
-}
-
-DuckLakeMetadataManager::V2_0AddedColumns DuckLakeMetadataManager::ProbeV2_0AddedColumns() {
-	V2_0AddedColumns added_columns;
-	for (auto &column : V2_0AddedColumnList()) {
+	vector<V2_0AddedColumn> added_columns;
+	for (auto &column : COLUMNS) {
 		if (!HasMetadataColumn(column.table, column.column)) {
-			added_columns.missing.push_back(column);
+			added_columns.push_back(column);
 		}
 	}
 	return added_columns;
 }
 
-string DuckLakeMetadataManager::V2_0AddedColumnsSql(const V2_0AddedColumns &added_columns) {
+string DuckLakeMetadataManager::V2_0AddedColumnsSql(const vector<V2_0AddedColumn> &added_columns) {
 	string query;
-	for (auto &column : added_columns.missing) {
+	for (auto &column : added_columns) {
 		query += StringUtil::Format("ALTER TABLE {METADATA_CATALOG}.%s ADD COLUMN %s %s;\n", column.table,
 		                            column.column, column.type);
 	}
@@ -2951,9 +2947,6 @@ string DuckLakeMetadataManager::MissingV2_0Step() {
 	complete_layout.emplace_back("ducklake_id_counter", "next_catalog_id");
 	complete_layout.emplace_back("ducklake_column_id_counter", "next_column_id");
 	complete_layout.emplace_back("ducklake_snapshot_remap", "branch_id");
-	for (auto &column : V2_0AddedColumnList()) {
-		complete_layout.emplace_back(column.table, column.column);
-	}
 	complete_layout.emplace_back("ducklake_sort_expression", "column_id");
 	if (!Query(ColumnProbeSql(complete_layout))->HasError()) {
 		return string();
@@ -2992,10 +2985,6 @@ string DuckLakeMetadataManager::MissingV2_0Step() {
 	}
 	if (!layout.remap.has_table) {
 		return "the record of merged snapshots";
-	}
-	if (!layout.added_columns.missing.empty()) {
-		auto &column = layout.added_columns.missing[0];
-		return StringUtil::Format("the column %s of %s", column.column, column.table);
 	}
 	if (!layout.sort_key_columns.has_column_id) {
 		return "the column column_id of ducklake_sort_expression";
@@ -3168,10 +3157,10 @@ ORDER BY expr.sort_id, expr.sort_key_index)",
 			return nullopt;
 		};
 		if (parsed[0]->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-			// Whether a list or map column is a key depends on its elements, which are not read here, so it stays
-			// an expression. Setting the sort again makes it a key.
+			// Child fields are not read here, so list and map keys cannot be validated. VARIANT has no child fields
+			// in the catalog and its type is complete without them.
 			auto column = find_column(parsed[0]->Cast<ColumnRefExpression>().GetColumnName());
-			if (column && column->second.IsNested()) {
+			if (column && DuckLakeTypes::IsNested(column->second)) {
 				continue;
 			}
 		}

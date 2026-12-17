@@ -4,6 +4,9 @@
 #include "common/ducklake_types.hpp"
 
 #include "duckdb/common/type_visitor.hpp"
+#include "duckdb/common/sorting/sort.hpp"
+#include "duckdb/execution/execution_context.hpp"
+#include "duckdb/parallel/thread_context.hpp"
 #include "storage/ducklake_insert.hpp"
 #include "storage/ducklake_table_entry.hpp"
 #include "storage/ducklake_transaction.hpp"
@@ -438,6 +441,27 @@ OperatorFinalResultType DuckLakeInlineData::OperatorFinalize(Pipeline &pipeline,
 	if (!gstate.global_inlined_data) {
 		// no inlined data, we are done
 		return OperatorFinalResultType::FINISHED;
+	}
+	if (!sort_orders.empty()) {
+		ThreadContext thread(context);
+		ExecutionContext execution(context, thread, &pipeline);
+		Sort sort(context, sort_orders, types, {});
+		auto global_sink = sort.GetGlobalSinkState(context);
+		auto local_sink = sort.GetLocalSinkState(execution);
+		OperatorSinkInput sink {*global_sink, *local_sink, input.interrupt_state};
+		for (auto &chunk : gstate.global_inlined_data->Chunks()) {
+			sort.Sink(execution, chunk, sink);
+		}
+		OperatorSinkCombineInput combine {*global_sink, *local_sink, input.interrupt_state};
+		sort.Combine(execution, combine);
+		gstate.global_inlined_data.reset();
+		OperatorSinkFinalizeInput finalize {*global_sink, input.interrupt_state};
+		sort.Finalize(context, finalize);
+		auto global_source = sort.GetGlobalSourceState(context, *global_sink);
+		auto local_source = sort.GetLocalSourceState(execution, *global_source);
+		OperatorSourceInput source {*global_source, *local_source, input.interrupt_state};
+		sort.MaterializeColumnData(execution, source);
+		gstate.global_inlined_data = sort.GetColumnData(source);
 	}
 	{
 		auto mutable_insert = insert.get_mutable();

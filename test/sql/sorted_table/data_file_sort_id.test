@@ -355,3 +355,27 @@ query II
 SELECT count(*), count(sort_id) FROM meta.ducklake_data_file WHERE table_id = memory.table_id_of('part')
 ----
 2	0
+
+statement ok
+SET threads = 4;
+PRAGMA verify_parallelism;
+CREATE TABLE overflow(i BIGINT);
+ALTER TABLE overflow SET SORTED BY (i);
+CALL dl.set_option('data_inlining_row_limit', 10000, table_name => 'overflow');
+INSERT INTO overflow SELECT 50000 - i FROM range(50000) t(i);
+
+query III
+SELECT count(*), min(i), max(i) FROM overflow
+----
+50000	1	50000
+
+query I
+SELECT count(*) FROM (SELECT i, lag(i) OVER (PARTITION BY filename ORDER BY file_row_number) AS previous FROM overflow)
+WHERE previous > i
+----
+0
+
+query II
+SELECT count(*), count(sort_id) FROM meta.ducklake_data_file WHERE table_id = memory.table_id_of('overflow')
+----
+1	1

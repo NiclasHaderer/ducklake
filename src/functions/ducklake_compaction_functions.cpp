@@ -2,6 +2,7 @@
 #include "functions/ducklake_table_functions.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "storage/ducklake_transaction.hpp"
 #include "storage/ducklake_catalog.hpp"
 #include "storage/ducklake_schema_entry.hpp"
@@ -34,6 +35,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/collation_binding.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 
 namespace duckdb {
@@ -98,6 +100,11 @@ vector<BoundOrderByNode> DuckLakeCompactor::BindSortOrders(Binder &binder, Schem
 		auto column_ref = make_uniq<BoundColumnRefExpression>(
 		    column.Name(), column.Type(), ColumnBinding(table_index, ProjectionIndex(column.Logical().index)));
 		auto key = DuckLakePartitionUtils::ApplyPartitionTransform(binder.context, std::move(column_ref), *field.key);
+		auto comparison_type = TypeVisitor::VisitReplace(key->GetReturnType(), [](const LogicalType &type) {
+			return type.id() == LogicalTypeId::VARCHAR ? LogicalType::VARCHAR_COLLATION("binary") : type;
+		});
+		CollationBinding::Get(binder.context)
+		    .PushCollation(binder.context, key, comparison_type, CollationType::ALL_COLLATIONS);
 		result.emplace_back(field.sort_direction, field.null_order, std::move(key));
 	}
 	return result;
