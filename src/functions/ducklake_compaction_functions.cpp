@@ -497,9 +497,9 @@ static bool ScanHasSortColumns(const DuckLakeTableEntry &latest_table, const Duc
 }
 
 //! Map a sort bound to the latest table onto the scan, false when it cannot be
-static bool MapSortToSchemaVersion(ClientContext &context, unique_ptr<Expression> &expr,
-                                   const DuckLakeTableEntry &latest_table, const DuckLakeTableEntry &table,
-                                   TableIndex scan_index) {
+bool DuckLakeCompactor::MapSortToSchemaVersion(ClientContext &context, unique_ptr<Expression> &expr,
+                                               const DuckLakeTableEntry &latest_table, const DuckLakeTableEntry &table,
+                                               TableIndex scan_index) {
 	bool mapped = true;
 	ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(expr, [&](BoundColumnRefExpression &column_ref,
 	                                                                               unique_ptr<Expression> &child) {

@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "storage/ducklake_transaction.hpp"
@@ -236,8 +237,9 @@ public:
 ////===--------------------------------------------------------------------===//
 //// Compaction Command Generator
 ////===--------------------------------------------------------------------===//
-static string GetFlushSortOrderSQL(ClientContext &context, DuckLakeCatalog &catalog, DuckLakeTransaction &transaction,
-                                   Binder &binder, const DuckLakeTableEntry &table, optional_ptr<DuckLakeSort> &sort) {
+static string PlanFlushSort(ClientContext &context, DuckLakeCatalog &catalog, DuckLakeTransaction &transaction,
+                            Binder &binder, const DuckLakeTableEntry &table, optional_ptr<DuckLakeSort> &sort,
+                            vector<BoundOrderByNode> &copy_orders) {
 	// use the latest sort setting, including one set earlier in this transaction
 	auto &latest_table = DuckLakeCompactor::GetLatestTableEntry(catalog, transaction, table);
 	auto sort_data = latest_table.GetSortData();
@@ -245,18 +247,18 @@ static string GetFlushSortOrderSQL(ClientContext &context, DuckLakeCatalog &cata
 		return string();
 	}
 	// bind in the user context so an invalid sort reports the same error as an insert
-	auto bound_orders = DuckLakeCompactor::BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(),
-	                                                      latest_table.GetFieldData(), latest_table.name,
-	                                                      binder.GenerateTableIndex(), *sort_data);
+	auto table_index = binder.GenerateTableIndex();
+	auto bound_orders =
+	    DuckLakeCompactor::BindSortOrders(binder, latest_table.schema, latest_table.GetColumns(),
+		                                  latest_table.GetFieldData(), latest_table.name, table_index, *sort_data);
 	for (auto &order : bound_orders) {
 		if (order.expression->IsVolatile()) {
 			// a volatile key has no stable order to sort the flushed rows by
 			return string();
 		}
 	}
-	auto sort_order_sql = DuckLakeSort::BuildSortOrderSQL(context, bound_orders, latest_table, table);
-	if (sort_order_sql.empty()) {
-		return sort_order_sql;
+	if (bound_orders.empty()) {
+		return string();
 	}
 	for (auto &field : sort_data->fields) {
 		if (!field.key) {
@@ -266,11 +268,24 @@ static string GetFlushSortOrderSQL(ClientContext &context, DuckLakeCatalog &cata
 		if (inlined_field && inlined_field->Type() != latest_table.GetFieldId(field.key->field_id)->Type()) {
 			// the rows were inlined before a retype of the key column, so they are sorted by its old type, which the
 			// current spec does not describe
-			return sort_order_sql;
+			return DuckLakeSort::BuildSortOrderSQL(context, bound_orders, latest_table, table);
 		}
 	}
 	sort = sort_data;
-	return sort_order_sql;
+	if (table.GetPartitionData() && sort_data->IsStable()) {
+		auto bindings = LogicalOperator::GenerateColumnBindings(table_index, table.GetColumns().PhysicalColumnCount());
+		ColumnBindingResolver resolver(std::move(bindings), table.GetColumns().GetColumnTypes());
+		for (auto &order : bound_orders) {
+			if (!DuckLakeCompactor::MapSortToSchemaVersion(context, order.expression, latest_table, table,
+			                                               table_index)) {
+				throw InternalException("Cannot map a stable sort key to the inlined schema");
+			}
+			resolver.VisitExpression(&order.expression);
+		}
+		copy_orders = std::move(bound_orders);
+		return string();
+	}
+	return DuckLakeSort::BuildSortOrderSQL(context, bound_orders, latest_table, table);
 }
 
 static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, DuckLakeCatalog &catalog,
@@ -284,7 +299,8 @@ static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, 
 	auto &table = *table_entry;
 
 	optional_ptr<DuckLakeSort> sort;
-	auto sort_order_sql = GetFlushSortOrderSQL(context, catalog, transaction, binder, table, sort);
+	vector<BoundOrderByNode> copy_orders;
+	auto sort_order_sql = PlanFlushSort(context, catalog, transaction, binder, table, sort, copy_orders);
 	optional_idx partition_id;
 	auto partition_data = table.GetPartitionData();
 	if (partition_data) {
@@ -303,6 +319,7 @@ static unique_ptr<LogicalOperator> GenerateFlushCommand(ClientContext &context, 
 	    copy);
 
 	copy->table_index = binder.GenerateTableIndex();
+	copy->order_columns = std::move(copy_orders);
 	auto sort_id = DuckLakeInsert::PreserveSortedOrder(*copy, sort);
 	copy->children.push_back(std::move(root));
 
