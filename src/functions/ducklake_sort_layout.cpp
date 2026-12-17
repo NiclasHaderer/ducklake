@@ -110,18 +110,15 @@ static string GetNotAKeyError(DuckLakeTableEntry &table, const DuckLakeSortField
 	auto column = GetColumnReference(table, *expression);
 	if (column) {
 		auto &type = column->Type();
-		if (type.id() == LogicalTypeId::LIST || type.id() == LogicalTypeId::MAP) {
-			// the migration to 2.0 leaves a list or map column an expression, as it does not read its elements
-			auto &field_id = table.GetFieldData().GetByRootIndex(PhysicalIndex(column->StorageOid()));
-			auto key = DuckLakeTableEntry::GetSortKey(
-			    nullptr, *expression, [&](const Identifier &) -> optional<pair<FieldIndex, LogicalType>> {
-				    return make_pair(field_id.GetFieldIndex(), type);
-			    });
-			if (key) {
-				return StringUtil::Format("column %s of type %s is not recorded as a sort key; run ALTER TABLE ... SET "
-				                          "SORTED BY again to make it one",
-				                          SQLIdentifier(column->Name()), type);
-			}
+		auto &field_id = table.GetFieldData().GetByRootIndex(PhysicalIndex(column->StorageOid()));
+		auto key = DuckLakeTableEntry::GetSortKey(nullptr, *expression,
+		                                          [&](const Identifier &) -> optional<pair<FieldIndex, LogicalType>> {
+			                                          return make_pair(field_id.GetFieldIndex(), type);
+		                                          });
+		if (key) {
+			return StringUtil::Format("column %s of type %s is not recorded as a sort key; run ALTER TABLE ... SET "
+			                          "SORTED BY again to make it one",
+			                          SQLIdentifier(column->Name()), type);
 		}
 		return StringUtil::Format("column %s of type %s cannot be a sort key", SQLIdentifier(column->Name()), type);
 	}

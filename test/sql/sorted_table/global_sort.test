@@ -101,6 +101,23 @@ query IIII
 CALL ducklake_merge_adjacent_files('dl', 'mp', global_sort => true)
 ----
 
+statement ok
+CREATE TABLE variant_keys(a INTEGER, v VARIANT, id INTEGER);
+ALTER TABLE variant_keys SET SORTED BY (a, v, id);
+INSERT INTO variant_keys VALUES (0, 2::VARIANT, 1), (0, 1.5::DOUBLE::VARIANT, 2);
+INSERT INTO variant_keys VALUES (0, 1::BIGINT::VARIANT, 3), (0, 'a'::VARIANT, 4);
+CALL ducklake_merge_adjacent_files('dl', 'variant_keys', global_sort => true);
+CREATE TEMP VIEW variant_ranked AS SELECT filename, file_row_number, 0 AS part, dense_rank() OVER (ORDER BY a, v, id) AS r FROM variant_keys;
+
+query II
+FROM out_of_order('variant_ranked')
+----
+0	0
+
+query IIII
+CALL ducklake_merge_adjacent_files('dl', 'variant_keys', global_sort => true)
+----
+
 # With more than one sort key, the files of a global sort share boundary values. New data that overlaps one of them
 # makes it undecided against its neighbours once it is rewritten, so the whole write is sorted again in one call.
 statement ok
@@ -357,7 +374,7 @@ statement error
 ALTER TABLE blocked SET SORTED BY (h);
 CALL ducklake_merge_adjacent_files('dl', 'blocked', global_sort => true);
 ----
-the file statistics hold no minimum and maximum of column h of type HUGEINT
+column h of type HUGEINT cannot be a sort key
 
 # The files written before a retype of a list or map key are sorted among themselves by the spec of their schema
 # version and keep its id, the files written after it by the new spec, and a second call rewrites nothing
