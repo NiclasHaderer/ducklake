@@ -105,9 +105,6 @@ public:
 	                                               const ColumnList &columns, const DuckLakeFieldData &field_data,
 	                                               const Identifier &table_name, TableIndex table_index,
 	                                               const DuckLakeSort &sort);
-	static bool MapSortToSchemaVersion(ClientContext &context, unique_ptr<Expression> &expr,
-	                                   const DuckLakeTableEntry &latest_table, const DuckLakeTableEntry &table,
-	                                   TableIndex scan_index);
 	static DuckLakeTableEntry &GetLatestTableEntry(DuckLakeCatalog &catalog, DuckLakeTransaction &transaction,
 	                                               const DuckLakeTableEntry &table);
 	static unique_ptr<LogicalOperator>

@@ -83,7 +83,7 @@ struct DuckLakeInsertPipeline {
 	//! Whether the sort keys depend on the session, like getvariable()
 	bool sort_requires_rebind = false;
 
-	PhysicalOperator &AttachInsert(PhysicalOperator &insert);
+	PhysicalOperator &AttachInsert(PhysicalOperator &insert, PhysicalOperator &copy);
 };
 
 class DuckLakeInsert : public PhysicalOperator {
@@ -152,10 +152,14 @@ public:
 	static Identifier InternalColumnName(const DuckLakeFieldData &field_data, const Identifier &name);
 	static DuckLakeInsertPipeline PlanInsertPipeline(ClientContext &context, PhysicalPlanGenerator &planner,
 	                                                 PhysicalOperator &plan, SchemaCatalogEntry &schema,
-	                                                 const Identifier &table_name, DuckLakeCopyInput &copy_input,
-	                                                 optional_ptr<DuckLakeSort> sort_data, bool sort_on_insert,
-	                                                 idx_t data_inlining_row_limit);
-	//! Records the order supplied by the input or the partitioned writer. Per-thread output has no ordering guarantee.
+	                                                 const ColumnList &columns, const DuckLakeFieldData &field_data,
+	                                                 const Identifier &table_name, optional_ptr<DuckLakeSort> sort_data,
+	                                                 bool sort_on_insert, idx_t data_inlining_row_limit);
+	static PhysicalOperator &PlanCopyForInsert(ClientContext &context, PhysicalPlanGenerator &planner,
+	                                           DuckLakeCopyInput &copy_input, DuckLakeInsertPipeline &pipeline);
+	//! Makes the copy keep the order of its input, sorted by sort, across the files it rotates. Returns the sort id
+	//! the written files record, invalid when the copy interleaves the rows (partitioned or per-thread output) or the
+	//! sort is not stable, see DuckLakeSort::IsStable.
 	static optional_idx PreserveSortedOrder(LogicalCopyToFile &copy, optional_ptr<DuckLakeSort> sort);
 	static PhysicalOperator &PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner,
 	                                    DuckLakeTableEntry &table, string encryption_key);
