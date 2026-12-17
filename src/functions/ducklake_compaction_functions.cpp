@@ -631,8 +631,7 @@ static vector<BoundOrderByNode> BindSortToScan(Binder &binder, LogicalOperator &
 			                            child.Cast<BoundSubqueryExpression>().IsCorrelated());
 		});
 		// a correlated subquery keeps the bindings of the latest table
-		if (correlated || !DuckLakeCompactor::MapSortToSchemaVersion(binder.context, order.expression, latest_table,
-		                                                             table, scan_index)) {
+		if (correlated || !MapSortToSchemaVersion(binder.context, order.expression, latest_table, table, scan_index)) {
 			return {};
 		}
 	}
